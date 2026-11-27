@@ -1,6 +1,5 @@
+using System;
 using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using UnityEditor;
 using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
@@ -27,6 +26,7 @@ namespace Feather.Editor
 
             var guids = AssetDatabase.FindAssets("t:JavaScript", new[] { "Assets" });
             var originals = new List<JavaScript>();
+            var collectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var guid in guids)
             {
@@ -41,25 +41,32 @@ namespace Feather.Editor
 
                 // Also write a Resources copy as JavaScript for player loading by name
                 var destPath = $"{ScriptsFolder}/{asset.name}.asset";
-                var copy = ScriptableObject.CreateInstance<JavaScript>();
+                collectedPaths.Add(destPath);
+                var copy = AssetDatabase.LoadAssetAtPath<JavaScript>(destPath);
+                var isNew = copy == null;
+                if (isNew)
+                    copy = ScriptableObject.CreateInstance<JavaScript>();
                 copy.SetImportData(asset.text, asset.ClassName, asset.ExtendsJsBehaviour, asset.ImportError);
                 copy.name = asset.name;
 
-                var existing = AssetDatabase.LoadAssetAtPath<JavaScript>(destPath);
-                if (existing != null)
-                    AssetDatabase.DeleteAsset(destPath);
-
-                AssetDatabase.CreateAsset(copy, destPath);
+                if (isNew)
+                    AssetDatabase.CreateAsset(copy, destPath);
+                else
+                    EditorUtility.SetDirty(copy);
             }
 
-            AssetDatabase.SaveAssets();
-            AssetDatabase.Refresh();
-
-            var collected = AssetDatabase.FindAssets("t:JavaScript", new[] { ScriptsFolder })
-                .Select(AssetDatabase.GUIDToAssetPath)
-                .Select(AssetDatabase.LoadAssetAtPath<JavaScript>)
-                .Where(a => a != null)
-                .ToList();
+            foreach (var guid in AssetDatabase.FindAssets(string.Empty, new[] { ScriptsFolder }))
+            {
+                var path = AssetDatabase.GUIDToAssetPath(guid);
+                var isGeneratedCopy =
+                    (path.EndsWith(".asset", StringComparison.OrdinalIgnoreCase) &&
+                     AssetDatabase.GetMainAssetTypeAtPath(path) == typeof(JavaScript)) ||
+                    path.EndsWith(".js.txt", StringComparison.OrdinalIgnoreCase) ||
+                    path.EndsWith(".jsu.txt", StringComparison.OrdinalIgnoreCase) ||
+                    path.EndsWith(".jsfeather.txt", StringComparison.OrdinalIgnoreCase);
+                if (isGeneratedCopy && !collectedPaths.Contains(path) && !AssetDatabase.DeleteAsset(path))
+                    throw new BuildFailedException($"[Feather] Could not remove obsolete player script: {path}");
+            }
 
             var manifest = AssetDatabase.LoadAssetAtPath<ScriptManifest>(ManifestPath);
             if (manifest == null)
@@ -68,7 +75,7 @@ namespace Feather.Editor
                 AssetDatabase.CreateAsset(manifest, ManifestPath);
             }
 
-            manifest.scripts = originals.Concat(collected).Distinct().ToArray();
+            manifest.scripts = originals.ToArray();
             EditorUtility.SetDirty(manifest);
             AssetDatabase.SaveAssets();
 

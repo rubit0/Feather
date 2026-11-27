@@ -86,7 +86,7 @@ namespace Feather
         };
 
         public string JsClassName =>
-            _scriptMeta?.Class?.Name ?? (script != null ? script.name.Split('.')[0] : null);
+            _scriptMeta?.Class?.Name ?? (script != null ? ResolveClassName() : null);
 
         public ObjectInstance JsInstance => _jsBehaviourInstance;
 
@@ -118,6 +118,7 @@ namespace Feather
             StopAllTrackedCoroutines();
             _gameObjectLifeCycleCallbacks.Clear();
             _jsBehaviourInstance = null;
+            _scriptMeta = null;
             _awakeInvoked = false;
         }
 
@@ -178,6 +179,11 @@ namespace Feather
         public void ReloadScript()
         {
             InvalidateJsInstance();
+            RunReloadLifecycle();
+        }
+
+        internal void RunReloadLifecycle()
+        {
             InitializeFromScript(callAwake: true);
             // Unity will not re-fire Start/OnEnable for an already-enabled host
             if (isActiveAndEnabled)
@@ -210,6 +216,9 @@ namespace Feather
                     return;
                 }
 
+                if (Runtime.Instance.IsScriptUnloaded(className))
+                    return;
+
                 // AssetBundle / late-loaded scripts: register from the assigned asset on first use
                 if (!Runtime.Instance.LoadedScripts.ContainsKey(className) &&
                     script != null &&
@@ -227,7 +236,15 @@ namespace Feather
                 }
 
                 _scriptMeta = Runtime.Instance.LoadedScripts[className];
-                _jsBehaviourInstance = Runtime.Instance.InstantiateClass(_scriptMeta.Class);
+                try
+                {
+                    _jsBehaviourInstance = Runtime.Instance.InstantiateClass(_scriptMeta.Class);
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogError(FormatLog($"Could not instantiate '{className}': {Runtime.FormatJsException(ex, script)}"));
+                    return;
+                }
                 _jsBehaviourInstance.Set("gameObject", JsValue.FromObject(Runtime.Instance.Engine, gameObject));
                 _jsBehaviourInstance.Set("transform", JsValue.FromObject(Runtime.Instance.Engine, transform));
 

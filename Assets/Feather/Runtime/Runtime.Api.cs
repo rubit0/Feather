@@ -197,11 +197,12 @@ namespace Feather
         {
             if (go == null || scriptAsset == null) return null;
 
+            var className = GetScriptClassName(scriptAsset);
+            if (IsScriptUnloaded(className))
+                return null;
+
             if (!string.IsNullOrEmpty(scriptAsset.text))
             {
-                var className = !string.IsNullOrEmpty(scriptAsset.ClassName)
-                    ? scriptAsset.ClassName
-                    : scriptAsset.name;
                 if (!string.IsNullOrEmpty(className) && !LoadedScripts.ContainsKey(className))
                     RegisterScript(scriptAsset);
             }

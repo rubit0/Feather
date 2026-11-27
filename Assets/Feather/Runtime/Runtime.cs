@@ -78,8 +78,8 @@ namespace Feather
             LoadScriptsFromResources();
 #endif
 
-            FeatherSettings.Log($"Loaded {LoadedScripts.Count} JavaScript classes");
             LoadRuntimeRegisteredScripts();
+            FeatherSettings.Log($"Loaded {LoadedScripts.Count} JavaScript classes");
         }
 
         /// <summary>
@@ -113,25 +113,43 @@ namespace Feather
             }
 
             var className = meta.Class.Name;
-            _unloadedScripts.Remove(className);
             if (LoadedScripts.ContainsKey(className) && !replace)
                 return null;
 
             if (LoadedScripts.ContainsKey(className) && replace)
             {
+                var hadPreviousOverride = _runtimeScripts.TryGetValue(className, out var previousSource);
                 _runtimeScripts[className] = source;
                 RebuildEngineAndLoadAll();
+                var replaced = LoadedScripts.ContainsKey(className);
+                if (!replaced)
+                {
+                    if (hadPreviousOverride)
+                        _runtimeScripts[className] = previousSource;
+                    else
+                        _runtimeScripts.Remove(className);
+                    RebuildEngineAndLoadAll();
+                }
                 if (Application.isPlaying)
                     ReloadAllHosts();
-                return className;
+                return replaced ? className : null;
             }
 
+            var wasUnloaded = _unloadedScripts.Remove(className);
             var displayName = string.IsNullOrEmpty(assetName) ? className : assetName;
             var registered = LoadScriptFromText(displayName, source, displayName, null);
             if (registered != null)
+            {
                 _runtimeScripts[className] = source;
+                if (wasUnloaded && Application.isPlaying)
+                    ReloadAllHosts();
+            }
+            else if (wasUnloaded)
+                _unloadedScripts.Add(className);
             return registered;
         }
+
+        internal bool IsScriptUnloaded(string className) => _unloadedScripts.Contains(className);
 
         /// <summary>Register a <see cref="JavaScript"/> asset (e.g. from an AssetBundle).</summary>
         public string RegisterScript(JavaScript script, bool replace = false)
@@ -232,7 +250,7 @@ namespace Feather
             foreach (var sb in all)
             {
                 if (sb != null && sb.script != null)
-                    sb.ReloadScript();
+                    sb.RunReloadLifecycle();
             }
         }
 
@@ -448,6 +466,10 @@ namespace Feather
                     FeatherSettings.LogScriptLoad($"Skip duplicate class {className} from {assetName}");
                     return null;
                 }
+
+                // Execute the override in the original script's load position.
+                if (_runtimeScripts.TryGetValue(className, out var runtimeSource) && body != runtimeSource)
+                    return LoadScriptFromText(className, runtimeSource, "runtime:" + className);
 
                 Engine.Execute(body);
                 LoadedScripts.Add(className, scriptMeta);
