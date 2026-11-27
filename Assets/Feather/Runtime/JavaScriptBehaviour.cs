@@ -91,6 +91,10 @@ namespace Feather
         public ObjectInstance JsInstance => _jsBehaviourInstance;
 
         private bool _awakeInvoked;
+        private bool _startInvoked;
+        private bool _unityAwakeCalled;
+        private bool _unityStartCalled;
+        private bool _initializingAttachment;
 
         /// <summary>True when this host's script class name (or asset stem) matches <paramref name="className"/>.</summary>
         public bool MatchesJsClass(string className)
@@ -120,16 +124,68 @@ namespace Feather
             _jsBehaviourInstance = null;
             _scriptMeta = null;
             _awakeInvoked = false;
+            _startInvoked = false;
         }
 
         private void Awake()
         {
-            InitializeFromScript(callAwake: true);
+            _unityAwakeCalled = true;
+            // AddComponent can call Awake before Feather assigns the script.
+            if (script != null)
+                InitializeFromScript(callAwake: true);
         }
 
-        private void Start() => CallLifecycle("Start");
-        private void OnEnable() => CallLifecycle("OnEnable");
-        private void OnDisable() => CallLifecycle("OnDisable");
+        private void Start()
+        {
+            _unityStartCalled = true;
+            InvokeStart();
+        }
+
+        private void InvokeStart()
+        {
+            if (_startInvoked || _jsBehaviourInstance == null)
+                return;
+            _startInvoked = true;
+            CallLifecycle("Start");
+        }
+
+        private void OnEnable()
+        {
+            if (_initializingAttachment)
+                return;
+            CallLifecycle("OnEnable");
+            if (_unityStartCalled && isActiveAndEnabled)
+                InvokeStart();
+        }
+
+        private void OnDisable()
+        {
+            if (!_initializingAttachment)
+                CallLifecycle("OnDisable");
+        }
+
+        internal void InitializeAttachedScript(JavaScript scriptAsset)
+        {
+            script = scriptAsset;
+            if (!gameObject.activeInHierarchy)
+            {
+                EnsureJsInstance();
+                return;
+            }
+
+            _initializingAttachment = true;
+            try
+            {
+                InitializeFromScript(callAwake: true);
+            }
+            finally
+            {
+                _initializingAttachment = false;
+            }
+
+            if (isActiveAndEnabled)
+                OnEnable();
+        }
         private void Update() => CallLifecycle("Update");
         private void LateUpdate() => CallLifecycle("LateUpdate");
         private void FixedUpdate() => CallLifecycle("FixedUpdate");
@@ -160,8 +216,17 @@ namespace Feather
         private void OnApplicationPause(bool pauseStatus) => CallLifecycle("OnApplicationPause", pauseStatus);
         private void OnApplicationQuit() => CallLifecycle("OnApplicationQuit");
         private void OnGUI() => CallLifecycle("OnGUI");
-        private void OnDrawGizmos() => CallLifecycle("OnDrawGizmos");
-        private void OnDrawGizmosSelected() => CallLifecycle("OnDrawGizmosSelected");
+        private void OnDrawGizmos()
+        {
+            if (Application.isPlaying)
+                CallLifecycle("OnDrawGizmos");
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            if (Application.isPlaying)
+                CallLifecycle("OnDrawGizmosSelected");
+        }
         private void OnAnimatorIK(int layerIndex) => CallLifecycle("OnAnimatorIK", layerIndex);
         private void OnAnimatorMove() => CallLifecycle("OnAnimatorMove");
 
@@ -184,13 +249,18 @@ namespace Feather
 
         internal void RunReloadLifecycle()
         {
-            InitializeFromScript(callAwake: true);
-            // Unity will not re-fire Start/OnEnable for an already-enabled host
-            if (isActiveAndEnabled)
+            _initializingAttachment = true;
+            try
             {
-                CallLifecycle("OnEnable");
-                CallLifecycle("Start");
+                InitializeFromScript(callAwake: _unityAwakeCalled);
             }
+            finally
+            {
+                _initializingAttachment = false;
+            }
+
+            if (isActiveAndEnabled)
+                OnEnable();
         }
 
         private void InitializeFromScript(bool callAwake)
@@ -242,7 +312,7 @@ namespace Feather
                 }
                 catch (Exception ex)
                 {
-                    Debug.LogError(FormatLog($"Could not instantiate '{className}': {Runtime.FormatJsException(ex, script)}"));
+                    LogJsError($"Could not instantiate '{className}'", ex);
                     return;
                 }
                 _jsBehaviourInstance.Set("gameObject", JsValue.FromObject(Runtime.Instance.Engine, gameObject));
@@ -265,12 +335,8 @@ namespace Feather
             if (script == null) return null;
             if (!string.IsNullOrEmpty(script.ClassName))
                 return script.ClassName;
-            try
-            {
-                if (Analyzer.TryAnalyze(script.text, out var meta, out _) && meta?.Class != null)
-                    return meta.Class.Name;
-            }
-            catch { /* fall through */ }
+            if (script.TryGetMetadata(out var meta, out _) && meta.Class != null)
+                return meta.Class.Name;
             return script.name.Split('.')[0];
         }
 
@@ -306,31 +372,40 @@ namespace Feather
 
         private void InjectSerializedProperties()
         {
-            // Bridge array is authoritative (Inspector values). Meta only supplies list/decorator hints.
-            if (properties == null || properties.Length == 0)
+            // Keep archived bridge slots serialized, but inject only fields in the current schema.
+            var metaProps = _scriptMeta?.Class?.Properties;
+            if (properties == null || properties.Length == 0 || metaProps == null)
                 return;
 
             var engine = Runtime.Instance.Engine;
-            var metaProps = _scriptMeta?.Class?.Properties;
-
-            foreach (var match in properties)
+            foreach (var meta in metaProps)
             {
-                if (string.IsNullOrEmpty(match.name))
+                var match = Array.Find(properties, property => MatchesFieldSlot(property, meta));
+                if (match == null && meta.FormerNames != null)
+                {
+                    var kind = KindFromAnalysis(meta);
+                    foreach (var formerName in meta.FormerNames)
+                    {
+                        match = Array.Find(properties, property =>
+                            property?.name == formerName && property.kind == kind && property.isList == meta.IsArray);
+                        if (match != null)
+                            break;
+                    }
+                }
+                if (match == null)
                     continue;
-
-                var meta = metaProps?.FirstOrDefault(p => p.Name == match.name);
 
                 switch (match.kind)
                 {
                     case BridgeKind.UnityEvent:
                         if (match.unityEvent != null)
-                            _jsBehaviourInstance.Set(match.name, JsValue.FromObject(engine, match.unityEvent));
+                            _jsBehaviourInstance.Set(meta.Name, JsValue.FromObject(engine, match.unityEvent));
                         break;
                     case BridgeKind.UnityObject:
                         InjectUnityObjectProperty(match, meta, engine);
                         break;
                     default:
-                        InjectPrimitiveProperty(match, engine);
+                        InjectPrimitiveProperty(match, meta.Name, engine);
                         break;
                 }
             }
@@ -347,7 +422,7 @@ namespace Feather
                 if (decorator == "UnityEvent")
                 {
                     var list = match.unityEventList != null ? match.unityEventList.ToArray() : Array.Empty<UnityEvent>();
-                    _jsBehaviourInstance.Set(match.name, JsValue.FromObject(engine, list));
+                    _jsBehaviourInstance.Set(meta.Name, JsValue.FromObject(engine, list));
                     return;
                 }
 
@@ -365,7 +440,7 @@ namespace Feather
                                 instances.Add(host.JsInstance);
                         }
                     }
-                    _jsBehaviourInstance.Set(match.name, JsValue.FromObject(engine, instances.ToArray()));
+                    _jsBehaviourInstance.Set(meta.Name, JsValue.FromObject(engine, instances.ToArray()));
                     return;
                 }
 
@@ -375,12 +450,12 @@ namespace Feather
                     || match.componentList.Count == 0;
                 if (useObjectList && match.gameObjectList != null)
                 {
-                    _jsBehaviourInstance.Set(match.name, JsValue.FromObject(engine, match.gameObjectList.ToArray()));
+                    _jsBehaviourInstance.Set(meta.Name, JsValue.FromObject(engine, match.gameObjectList.ToArray()));
                     return;
                 }
 
                 var components = match.componentList != null ? match.componentList.ToArray() : Array.Empty<Component>();
-                _jsBehaviourInstance.Set(match.name, JsValue.FromObject(engine, components));
+                _jsBehaviourInstance.Set(meta.Name, JsValue.FromObject(engine, components));
                 return;
             }
 
@@ -392,23 +467,23 @@ namespace Feather
                     host.EnsureJsInstance();
                     if (host.JsInstance != null)
                     {
-                        _jsBehaviourInstance.Set(match.name, host.JsInstance);
+                        _jsBehaviourInstance.Set(meta.Name, host.JsInstance);
                         return;
                     }
                 }
-                _jsBehaviourInstance.Set(match.name, JsValue.Undefined);
+                _jsBehaviourInstance.Set(meta.Name, JsValue.Undefined);
                 return;
             }
 
             var objectToInject = match.gameObject != null ? match.gameObject : (UnityEngine.Object)match.component;
             _jsBehaviourInstance.Set(
-                match.name,
+                meta.Name,
                 objectToInject != null
                     ? JsValue.FromObject(engine, objectToInject)
                     : JsValue.Undefined);
         }
 
-        private void InjectPrimitiveProperty(BridgeProperties match, Engine engine)
+        private void InjectPrimitiveProperty(BridgeProperties match, string fieldName, Engine engine)
         {
             object value = match.kind switch
             {
@@ -423,7 +498,7 @@ namespace Feather
                 _ => null
             };
             if (value != null)
-                _jsBehaviourInstance.Set(match.name, JsValue.FromObject(engine, value));
+                _jsBehaviourInstance.Set(fieldName, JsValue.FromObject(engine, value));
         }
 
         private void CacheLifecycleCallbacks()
@@ -453,7 +528,7 @@ namespace Feather
             }
             catch (Exception ex)
             {
-                Debug.LogError(FormatLog($"Error in {name}: {Runtime.FormatJsException(ex, script)}"));
+                LogJsError($"Error in {name}", ex);
             }
         }
 
@@ -470,7 +545,7 @@ namespace Feather
             }
             catch (Exception ex)
             {
-                Debug.LogError(FormatLog($"Error calling {methodName}: {Runtime.FormatJsException(ex, script)}"));
+                LogJsError($"Error calling {methodName}", ex);
             }
         }
 
@@ -524,7 +599,7 @@ namespace Feather
             }
             catch (Exception ex)
             {
-                Debug.LogError(FormatLog($"startCoroutine error: {Runtime.FormatJsException(ex, script)}"));
+                LogJsError("startCoroutine error", ex);
                 return null;
             }
 
@@ -560,11 +635,11 @@ namespace Feather
                     var next = iterator.Get("next");
                     if (!(next.AsObject() is Function nextFn))
                         yield break;
-                    step = nextFn.Call(iterator, NoArgs);
+                    step = GeneratorStepConstraint.Call(nextFn, iterator);
                 }
                 catch (Exception ex)
                 {
-                    Debug.LogError(FormatLog($"coroutine error: {Runtime.FormatJsException(ex, script)}"));
+                    LogJsError("coroutine error", ex);
                     yield break;
                 }
 
@@ -615,7 +690,7 @@ namespace Feather
                 }
                 catch (Exception ex)
                 {
-                    Debug.LogError(FormatLog($"invoke error: {Runtime.FormatJsException(ex, script)}"));
+                    LogJsError("invoke error", ex);
                     yield break;
                 }
 
@@ -626,6 +701,8 @@ namespace Feather
 
         private object TrackGeneratorCoroutine(Coroutine co, ObjectInstance iterator)
         {
+            if (co == null)
+                return null;
             _jsCoroutines.Add(co);
             if (iterator != null)
                 _coroutineIterators[co] = iterator;
@@ -685,12 +762,17 @@ namespace Feather
             {
                 var ret = iterator.Get("return");
                 if (ret.IsObject() && ret.AsObject() is Function retFn)
-                    retFn.Call(iterator, NoArgs);
+                    GeneratorStepConstraint.Call(retFn, iterator);
             }
             catch
             {
                 // best-effort cleanup for generator finally blocks
             }
+        }
+
+        private void LogJsError(string message, Exception exception)
+        {
+            Debug.LogError(FormatLog($"{message}: {Runtime.FormatJsDiagnostic(exception, script)}"), this);
         }
 
         private string FormatLog(string message)
@@ -732,6 +814,10 @@ namespace Feather
                 _ => BridgeKind.UnityObject
             };
         }
+
+        public static bool MatchesFieldSlot(BridgeProperties bridge, Analysis.Property field) =>
+            bridge != null && bridge.name == field.Name && bridge.isList == field.IsArray &&
+            bridge.kind == KindFromAnalysis(field);
 
         public static void ApplyDefaults(BridgeProperties bridge, Analysis.Property prop)
         {

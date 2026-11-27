@@ -11,6 +11,8 @@ namespace Feather.Analysis
 {
     public static class Analyzer
     {
+        internal const string NoClassDeclarationError = "No class declaration found";
+
         private static readonly HashSet<string> SkippedFieldNames = new HashSet<string>
         {
             "gameObject", "transform"
@@ -71,7 +73,10 @@ namespace Feather.Analysis
             return classes.FirstOrDefault(c => c.ExtendsJsBehaviour) ?? classes.First();
         }
 
-        public static bool TryAnalyze(string rawScript, out ScriptMeta meta, out string error)
+        public static bool TryAnalyze(string rawScript, out ScriptMeta meta, out string error) =>
+            TryAnalyze(rawScript, out meta, out error, allowHelpers: false);
+
+        public static bool TryAnalyze(string rawScript, out ScriptMeta meta, out string error, bool allowHelpers)
         {
             meta = null;
             error = null;
@@ -80,7 +85,13 @@ namespace Feather.Analysis
                 var script = ParseScript(rawScript);
                 if (!IsScriptValid(script))
                 {
-                    error = "No class declaration found";
+                    if (allowHelpers)
+                    {
+                        meta = new ScriptMeta { Imports = GetImportsFromScript(script) };
+                        return true;
+                    }
+
+                    error = NoClassDeclarationError;
                     return false;
                 }
 
@@ -147,7 +158,8 @@ namespace Feather.Analysis
                         Name = classDeclaration.Id.Name,
                         ExtendsJsBehaviour = classDeclaration.SuperClass?.ToString() == "jsBehaviour",
                         Properties = GetClassProperties(classDeclaration.Body),
-                        Methods = GetClassMethods(classDeclaration.Body)
+                        Methods = GetClassMethods(classDeclaration.Body),
+                        EventMethods = GetEventMethods(classDeclaration.Body)
                     })
                 .ToList();
         }
@@ -203,13 +215,23 @@ namespace Feather.Analysis
                 result.Add(prop);
             }
 
+            var claimedNames = new HashSet<string>(result.Select(property => property.Name), StringComparer.Ordinal);
+            foreach (var property in result)
+            {
+                foreach (var formerName in property.FormerNames)
+                {
+                    if (!claimedNames.Add(formerName))
+                        throw new InvalidOperationException($"Former field name '{formerName}' on '{property.Name}' is already in use.");
+                }
+            }
+
             return result;
         }
 
         private static readonly HashSet<string> InspectorMetaDecoratorNames = new HashSet<string>
         {
             "Public", "Range", "Tooltip", "Header", "Space", "TextArea", "Multiline",
-            "Min", "Max", "Required", "Scene", "Assets", "Layer", "Tag", "ColorUsage"
+            "Min", "Max", "Required", "Scene", "Assets", "Layer", "Tag", "ColorUsage", "FormerlySerializedAs"
         };
 
         /// <summary>Unity structs/classes that are not Inspector-bridged — must not become Object fields.</summary>
@@ -301,6 +323,11 @@ namespace Feather.Analysis
             switch (name)
             {
                 case "Public":
+                    break;
+                case "FormerlySerializedAs":
+                    if (!TryGetStringArg(args, 0, out var formerName) || string.IsNullOrWhiteSpace(formerName))
+                        throw new InvalidOperationException($"FormerlySerializedAs on '{prop.Name}' requires a former field name.");
+                    prop.FormerNames.Add(formerName);
                     break;
                 case "Tooltip":
                     if (TryGetStringArg(args, 0, out var tip))
@@ -904,6 +931,18 @@ namespace Feather.Analysis
                 .Cast<MethodDefinition>()
                 .Where(md => md.Key is Identifier)
                 .Select(md => ((Identifier)md.Key).Name)
+                .ToList();
+        }
+
+        private static List<string> GetEventMethods(ClassBody classBody)
+        {
+            return classBody.Body.OfType<MethodDefinition>()
+                .Where(method => method.Kind == PropertyKind.Method && !method.Static && !method.Computed &&
+                    method.Value.Params.Count == 0 && !method.Value.Generator && !method.Value.Async)
+                .Select(method => method.Key)
+                .OfType<Identifier>()
+                .Select(identifier => identifier.Name)
+                .Distinct(StringComparer.Ordinal)
                 .ToList();
         }
     }

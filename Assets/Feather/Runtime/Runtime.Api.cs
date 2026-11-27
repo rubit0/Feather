@@ -16,7 +16,6 @@ namespace Feather
     /// <summary>JS-facing Feather utilities (discovery, bundles, scenes, dynamic hosts).</summary>
     public partial class Runtime
     {
-        private readonly List<JsValue> _sceneLoadedCallbacks = new List<JsValue>();
         private bool _sceneLoadedHooked;
 
         private void EnsureSceneLoadedHook()
@@ -28,49 +27,46 @@ namespace Feather
 
         private void OnUnitySceneLoaded(Scene scene, LoadSceneMode mode)
         {
-            if (_sceneLoadedCallbacks.Count == 0 || Engine == null) return;
-            var sceneVal = JsValue.FromObject(Engine, scene);
-            var modeVal = JsValue.FromObject(Engine, mode);
-            foreach (var cb in _sceneLoadedCallbacks.ToArray())
+            var session = _session;
+            if (session.SceneCallbacks.Count == 0 || session.Engine == null)
+                return;
+
+            var sceneVal = JsValue.FromObject(session.Engine, scene);
+            var modeVal = JsValue.FromObject(session.Engine, mode);
+            foreach (var callback in session.SceneCallbacks.ToArray())
             {
+                if (!ReferenceEquals(session, _session))
+                    break;
                 try
                 {
-                    if (cb.AsObject() is Function fn)
+                    if (callback.AsObject() is Function fn)
                         fn.Call(JsValue.Undefined, new[] { sceneVal, modeVal });
                 }
                 catch (Exception ex)
                 {
-                    Debug.LogError($"[Feather] onSceneLoaded error: {FormatJsException(ex, null)}");
+                    Debug.LogError($"[Feather] onSceneLoaded error: {FormatJsDiagnostic(ex)}");
                 }
             }
-        }
-
-        private void ClearJsSessionCallbacks()
-        {
-            _sceneLoadedCallbacks.Clear();
         }
 
         public string[] ListScripts() => LoadedScripts.Keys.OrderBy(k => k).ToArray();
 
         public bool UnloadScript(string className)
         {
-            if (string.IsNullOrEmpty(className)) return false;
-
-            var had = LoadedScripts.ContainsKey(className)
-                || _runtimeScripts.ContainsKey(className)
-                || _scriptContents.ContainsKey(className);
-            if (!had) return false;
+            if (_reloadingHosts || string.IsNullOrEmpty(className) ||
+                (!LoadedScripts.ContainsKey(className) && !_runtimeScripts.ContainsKey(className)))
+                return false;
 
             _unloadedScripts.Add(className);
+            var hadOverride = _runtimeScripts.TryGetValue(className, out var original);
             _runtimeScripts.Remove(className);
-            _scriptContents.Remove(className);
-            _scriptAssets.Remove(className);
-            LoadedScripts.Remove(className);
+            if (TryReloadEngine(Application.isPlaying))
+                return true;
 
-            RebuildEngineAndLoadAll();
-            if (Application.isPlaying)
-                ReloadAllHosts();
-            return true;
+            _unloadedScripts.Remove(className);
+            if (hadOverride)
+                _runtimeScripts[className] = original;
+            return false;
         }
 
         public AssetBundle LoadBundleFromMemory(byte[] data, bool replace = false)
@@ -100,14 +96,16 @@ namespace Feather
                 return;
             }
 
-            StartCoroutine(DownloadAndRegisterCoroutine(url, onComplete, replace));
+            StartCoroutine(DownloadAndRegisterCoroutine(url, onComplete, replace, null));
         }
 
-        private IEnumerator DownloadAndRegisterCoroutine(string url, Action<string, string> onComplete, bool replace)
+        private IEnumerator DownloadAndRegisterCoroutine(string url, Action<string, string> onComplete, bool replace, ScriptSession owner)
         {
             using (var req = UnityWebRequest.Get(url))
             {
                 yield return req.SendWebRequest();
+                if (owner != null && !ReferenceEquals(owner, _session))
+                    yield break;
 #if UNITY_2020_2_OR_NEWER
                 if (req.result != UnityWebRequest.Result.Success)
 #else
@@ -201,24 +199,11 @@ namespace Feather
             if (IsScriptUnloaded(className))
                 return null;
 
-            if (!string.IsNullOrEmpty(scriptAsset.text))
-            {
-                if (!string.IsNullOrEmpty(className) && !LoadedScripts.ContainsKey(className))
-                    RegisterScript(scriptAsset);
-            }
-
-            // Defer Awake until script is assigned
-            var wasActive = go.activeSelf;
-            if (wasActive) go.SetActive(false);
+            if (!LoadedScripts.ContainsKey(className) && RegisterScript(scriptAsset) == null)
+                return null;
 
             var host = go.AddComponent<JavaScriptBehaviour>();
-            host.script = scriptAsset;
-
-            if (wasActive)
-                go.SetActive(true);
-            else
-                host.EnsureJsInstance();
-
+            host.InitializeAttachedScript(scriptAsset);
             return host.JsInstance;
         }
 
@@ -232,10 +217,10 @@ namespace Feather
             }
 
             JavaScript asset = null;
-            if (_scriptAssets.TryGetValue(className, out var existing))
+            if (_session.Assets.TryGetValue(className, out var existing))
                 asset = existing;
 
-            if (asset == null && _scriptContents.TryGetValue(className, out var source))
+            if (asset == null && _session.Contents.TryGetValue(className, out var source))
             {
                 asset = ScriptableObject.CreateInstance<JavaScript>();
                 asset.SetImportData(source, className, true);
@@ -275,7 +260,7 @@ namespace Feather
                 }
                 catch (Exception ex)
                 {
-                    Debug.LogError($"[Feather] waitUntil predicate error: {FormatJsException(ex, null)}");
+                    Debug.LogError($"[Feather] waitUntil predicate error: {FormatJsDiagnostic(ex)}");
                     return true;
                 }
             });
@@ -294,7 +279,7 @@ namespace Feather
                 }
                 catch (Exception ex)
                 {
-                    Debug.LogError($"[Feather] waitWhile predicate error: {FormatJsException(ex, null)}");
+                    Debug.LogError($"[Feather] waitWhile predicate error: {FormatJsDiagnostic(ex)}");
                     return false;
                 }
             });
@@ -302,34 +287,60 @@ namespace Feather
 
         // ── JS bindings ──────────────────────────────────────────────────
 
-        private void RegisterFeatherApi()
+        private void RegisterFeatherApi(ScriptSession session)
         {
             EnsureSceneLoadedHook();
-            Engine.SetValue("Feather", new
+            session.Engine.SetValue("Feather", new
             {
-                require = new Func<string, object>(RequireScript),
-                findBehaviour = new Func<JsValue, JsValue, object>(FindJsBehaviour),
-                findBehaviours = new Func<JsValue, JsValue, object>(FindJsBehaviours),
-                findBehavioursInScene = new Func<JsValue, JsValue, JsValue, object>(FindBehavioursInSceneFromJs),
-                getBehaviour = new Func<JsValue, JsValue, object>(GetBehaviourFromJs),
-                createBehaviour = new Func<JsValue, JsValue, object>(CreateBehaviourFromJs),
-                listScripts = new Func<object>(ListScripts),
-                getScript = new Func<JsValue, object>(GetScriptFromJs),
-                isScriptLoaded = new Func<JsValue, bool>(IsScriptLoadedFromJs),
-                registerScript = new Func<JsValue, JsValue, JsValue, object>(RegisterScriptFromJs),
-                registerScriptsFromBundle = new Func<JsValue, JsValue, object>(RegisterScriptsFromBundleFromJs),
-                loadBundleFromFile = new Func<JsValue, JsValue, object>(LoadBundleFromFileFromJs),
-                loadBundleFromMemory = new Func<JsValue, JsValue, object>(LoadBundleFromMemoryFromJs),
-                downloadAndRegister = new Action<JsValue, JsValue, JsValue>(DownloadAndRegisterFromJs),
-                unloadScript = new Func<JsValue, bool>(UnloadScriptFromJs),
-                reloadAll = new Action(ReloadAll),
-                onSceneLoaded = new Action<JsValue>(OnSceneLoadedFromJs),
+                require = new Func<string, object>(path => RequireScript(session, path)),
+                findBehaviour = new Func<JsValue, JsValue, object>((type, options) =>
+                    IsLive(session) ? FindJsBehaviour(type, options) : JsValue.Undefined),
+                findBehaviours = new Func<JsValue, JsValue, object>((type, options) =>
+                    IsLive(session) ? FindJsBehaviours(type, options) : Array.Empty<object>()),
+                findBehavioursInScene = new Func<JsValue, JsValue, JsValue, object>((scene, type, options) =>
+                    IsLive(session) ? FindBehavioursInSceneFromJs(scene, type, options) : Array.Empty<object>()),
+                getBehaviour = new Func<JsValue, JsValue, object>((target, type) =>
+                    IsLive(session) ? GetBehaviourFromJs(target, type) : JsValue.Undefined),
+                createBehaviour = new Func<JsValue, JsValue, object>((target, script) =>
+                    RequireLive(session, nameof(CreateBehaviour)) ? CreateBehaviourFromJs(target, script) : null),
+                listScripts = new Func<object>(() => session.Scripts.Keys.OrderBy(key => key).ToArray()),
+                getScript = new Func<JsValue, object>(type => GetScriptFromJs(session, type)),
+                isScriptLoaded = new Func<JsValue, bool>(type => IsScriptLoadedFromJs(session, type)),
+                registerScript = new Func<JsValue, JsValue, JsValue, object>((source, name, replace) =>
+                    RequireLive(session, nameof(RegisterScript)) ? RegisterScriptFromJs(source, name, replace) : null),
+                registerScriptsFromBundle = new Func<JsValue, JsValue, object>((bundle, replace) =>
+                    RequireLive(session, nameof(RegisterScriptsFromBundle)) ? RegisterScriptsFromBundleFromJs(bundle, replace) : null),
+                loadBundleFromFile = new Func<JsValue, JsValue, object>((path, replace) =>
+                    RequireLive(session, nameof(LoadBundleFromFile)) ? LoadBundleFromFileFromJs(path, replace) : null),
+                loadBundleFromMemory = new Func<JsValue, JsValue, object>((data, replace) =>
+                    RequireLive(session, nameof(LoadBundleFromMemory)) ? LoadBundleFromMemoryFromJs(data, replace) : null),
+                downloadAndRegister = new Action<JsValue, JsValue, JsValue>((url, callback, replace) =>
+                {
+                    RequireLive(session, nameof(DownloadAndRegister));
+                    DownloadAndRegisterFromJs(session, url, callback, replace);
+                }),
+                unloadScript = new Func<JsValue, bool>(type => RequireLive(session, nameof(UnloadScript)) && UnloadScriptFromJs(type)),
+                reloadAll = new Action(() =>
+                {
+                    RequireLive(session, nameof(ReloadAll));
+                    ReloadAll();
+                }),
+                onSceneLoaded = new Action<JsValue>(callback => OnSceneLoadedFromJs(session, callback)),
                 waitForSeconds = new Func<float, object>(WaitForSecondsYield),
                 waitForEndOfFrame = new Func<object>(WaitForEndOfFrameYield),
                 waitUntil = new Func<JsValue, object>(WaitUntilYield),
                 waitWhile = new Func<JsValue, object>(WaitWhileYield),
             });
-            Engine.Execute("function require(path) { return Feather.require(path); }");
+            session.Engine.Execute("function require(path) { return Feather.require(path); }");
+        }
+
+        private bool IsLive(ScriptSession session) => ReferenceEquals(session, _session);
+
+        private bool RequireLive(ScriptSession session, string operation)
+        {
+            if (!IsLive(session))
+                throw new InvalidOperationException($"Feather.{operation} requires a running script session. Call it from a behaviour callback.");
+            return true;
         }
 
         private object RegisterScriptFromJs(JsValue sourceOrAsset, JsValue nameOrReplace, JsValue replaceArg)
@@ -392,10 +403,10 @@ namespace Feather
             return LoadBundleFromFile(pathArg.AsString(), replace);
         }
 
-        private bool IsScriptLoadedFromJs(JsValue classNameOrType)
+        private static bool IsScriptLoadedFromJs(ScriptSession session, JsValue classNameOrType)
         {
             var className = ResolveJsClassName(classNameOrType);
-            return !string.IsNullOrEmpty(className) && LoadedScripts.ContainsKey(className);
+            return !string.IsNullOrEmpty(className) && session.Scripts.ContainsKey(className);
         }
 
         private static string ResolveJsClassName(JsValue arg)
@@ -417,12 +428,12 @@ namespace Feather
         private static bool MatchesJsClass(JavaScriptBehaviour host, string className) =>
             host != null && host.MatchesJsClass(className);
 
-        private object GetScriptFromJs(JsValue classNameOrType)
+        private static object GetScriptFromJs(ScriptSession session, JsValue classNameOrType)
         {
             var className = ResolveJsClassName(classNameOrType);
-            if (string.IsNullOrEmpty(className) || !LoadedScripts.ContainsKey(className))
+            if (string.IsNullOrEmpty(className) || !session.Scripts.ContainsKey(className))
                 return JsValue.Undefined;
-            return Engine.GetValue(className);
+            return session.Engine.GetValue(className);
         }
 
         private bool UnloadScriptFromJs(JsValue classNameOrType)
@@ -484,7 +495,7 @@ namespace Feather
             return FindBehavioursInScene(scene, className, includeInactive);
         }
 
-        private void OnSceneLoadedFromJs(JsValue callback)
+        private static void OnSceneLoadedFromJs(ScriptSession session, JsValue callback)
         {
             if (IsJsMissing(callback)) return;
             if (!(callback.AsObject() is Function))
@@ -492,7 +503,7 @@ namespace Feather
                 Debug.LogWarning("[Feather] onSceneLoaded expects a function.");
                 return;
             }
-            _sceneLoadedCallbacks.Add(callback);
+            session.SceneCallbacks.Add(callback);
         }
 
         private object LoadBundleFromMemoryFromJs(JsValue dataArg, JsValue replaceArg)
@@ -507,9 +518,9 @@ namespace Feather
             return LoadBundleFromMemory(bytes, replace);
         }
 
-        private void DownloadAndRegisterFromJs(JsValue urlArg, JsValue callbackArg, JsValue replaceArg)
+        private void DownloadAndRegisterFromJs(ScriptSession session, JsValue urlArg, JsValue callbackArg, JsValue replaceArg)
         {
-            if (IsJsMissing(urlArg) || !urlArg.IsString())
+            if (IsJsMissing(urlArg) || !urlArg.IsString() || string.IsNullOrWhiteSpace(urlArg.AsString()))
             {
                 Debug.LogWarning("[Feather] downloadAndRegister expects a url string.");
                 return;
@@ -520,9 +531,9 @@ namespace Feather
                 callback = fn;
 
             var replace = !IsJsMissing(replaceArg) && replaceArg.IsBoolean() && replaceArg.AsBoolean();
-            DownloadAndRegister(urlArg.AsString(), (className, error) =>
+            StartCoroutine(DownloadAndRegisterCoroutine(urlArg.AsString(), (className, error) =>
             {
-                if (callback == null) return;
+                if (callback == null || !IsLive(session)) return;
                 try
                 {
                     callback.Call(
@@ -535,9 +546,9 @@ namespace Feather
                 }
                 catch (Exception ex)
                 {
-                    Debug.LogError($"[Feather] downloadAndRegister callback error: {FormatJsException(ex, null)}");
+                    Debug.LogError($"[Feather] downloadAndRegister callback error: {FormatJsDiagnostic(ex)}");
                 }
-            }, replace);
+            }, replace, session));
         }
 
         private static byte[] TryReadBytes(JsValue value)
@@ -571,9 +582,7 @@ namespace Feather
             var className = ResolveJsClassName(classNameOrType);
             if (string.IsNullOrEmpty(className)) return null;
             var includeInactive = ReadIncludeInactive(optionsArg);
-            var hosts = includeInactive
-                ? UnityEngine.Object.FindObjectsByType<JavaScriptBehaviour>(FindObjectsInactive.Include)
-                : UnityEngine.Object.FindObjectsByType<JavaScriptBehaviour>(FindObjectsInactive.Exclude);
+            var hosts = FindHosts(includeInactive);
             foreach (var host in hosts)
             {
                 if (host == null || !MatchesJsClass(host, className)) continue;
@@ -591,9 +600,7 @@ namespace Feather
                 return Array.Empty<object>();
 
             var includeInactive = ReadIncludeInactive(optionsArg);
-            var hosts = includeInactive
-                ? UnityEngine.Object.FindObjectsByType<JavaScriptBehaviour>(FindObjectsInactive.Include)
-                : UnityEngine.Object.FindObjectsByType<JavaScriptBehaviour>(FindObjectsInactive.Exclude);
+            var hosts = FindHosts(includeInactive);
 
             var list = new List<object>();
             foreach (var host in hosts)

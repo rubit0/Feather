@@ -81,6 +81,7 @@ namespace Feather
         {
             cfg.Debugger.Enabled = false;
             cfg.ExperimentalFeatures = ExperimentalFeature.Generators;
+            cfg.Constraints.Constraints.Add(new GeneratorStepConstraint());
             var allowReflection = AllowSystemReflection;
             cfg.Interop.AllowGetType = allowReflection;
             cfg.Interop.AllowSystemReflection = allowReflection;
@@ -207,7 +208,7 @@ namespace Feather
             var extraKey = extras == null || extras.Length == 0
                 ? ""
                 : string.Join(",", extras.OrderBy(n => n));
-            return $"{version}:{names.GetHashCode():X8}:reflect={AllowSystemReflection}:pkg={extraKey.GetHashCode():X8}";
+            return $"{version}:{names.GetHashCode():X8}:reflect={AllowSystemReflection}:pkg={extraKey.GetHashCode():X8}:defs=2";
         }
 
         /// <summary>C# operator method → JS-friendly static alias (shared with TypeScript generation).</summary>
@@ -326,6 +327,7 @@ Unity = new Proxy(__UnityRaw, {
             sb.AppendLine("function List(type) { return __featherRef; }");
             sb.AppendLine("function Range(min, max) { return __featherRef; }");
             sb.AppendLine("function Tooltip(text) { return __featherRef; }");
+            sb.AppendLine("function FormerlySerializedAs(oldName) { return __featherRef; }");
             sb.AppendLine("function Header(text) { return __featherRef; }");
             sb.AppendLine("function Space(pixels) { return __featherRef; }");
             sb.AppendLine("function Multiline(lines) { return __featherRef; }");

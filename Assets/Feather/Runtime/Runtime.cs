@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text.RegularExpressions;
 using Feather.Analysis;
 using Jint;
 using Jint.Native;
@@ -13,21 +12,36 @@ namespace Feather
 {
     public partial class Runtime : MonoBehaviour
     {
-        public static Runtime Instance { get; private set; }
-        public Engine Engine { get; private set; }
-        public Dictionary<string, ScriptMeta> LoadedScripts { get; set; } = new Dictionary<string, ScriptMeta>();
+        private sealed class ScriptSession
+        {
+            internal Engine Engine;
+            internal bool HasErrors;
+            internal Dictionary<string, ScriptMeta> Scripts = new Dictionary<string, ScriptMeta>();
+            internal readonly Dictionary<string, string> Contents = new Dictionary<string, string>();
+            internal readonly Dictionary<string, JavaScript> Assets = new Dictionary<string, JavaScript>();
+            internal readonly HashSet<string> AssetPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            internal readonly HashSet<string> RequiredPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            internal readonly HashSet<string> AttemptedOverrides = new HashSet<string>(StringComparer.Ordinal);
+            internal readonly Dictionary<string, object> RequireCache = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            internal readonly List<JsValue> SceneCallbacks = new List<JsValue>();
+        }
 
-        private readonly Dictionary<string, string> _scriptContents = new Dictionary<string, string>();
-        private readonly Dictionary<string, JavaScript> _scriptAssets = new Dictionary<string, JavaScript>();
-        private readonly Dictionary<string, object> _requireCache = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        private ScriptSession _session = new ScriptSession();
+        private bool _reloadingHosts;
+        private bool _preparingSession;
+
+        public static Runtime Instance { get; private set; }
+        public Engine Engine => _session.Engine;
+        public Dictionary<string, ScriptMeta> LoadedScripts
+        {
+            get => _session.Scripts;
+            set => _session.Scripts = value;
+        }
+
         /// <summary>Scripts registered at runtime (AssetBundle, backend) — re-applied on engine rebuild.</summary>
         private readonly Dictionary<string, string> _runtimeScripts = new Dictionary<string, string>(StringComparer.Ordinal);
         /// <summary>Classes excluded by <see cref="UnloadScript"/> for this session (skip on rebuild).</summary>
         private readonly HashSet<string> _unloadedScripts = new HashSet<string>(StringComparer.Ordinal);
-
-        private static readonly Regex JsStackFrameRegex = new Regex(
-            @"[:(](?<line>\d+):(?<col>\d+)\)?\s*$",
-            RegexOptions.Compiled | RegexOptions.Multiline);
 
         private void Awake()
         {
@@ -60,26 +74,76 @@ namespace Feather
 
         public void RebuildEngineAndLoadAll()
         {
-            LoadedScripts.Clear();
-            _scriptContents.Clear();
-            _scriptAssets.Clear();
-            _requireCache.Clear();
+            if (_reloadingHosts)
+                return;
 
-            Engine = UnityApiSurface.CreateEngine();
-            ClearJsSessionCallbacks();
-            RegisterFeatherApi();
+            if (Engine == null)
+                BuildSession(installBeforeLoad: true);
+            else
+                TryReloadEngine(Application.isPlaying);
+        }
+
+        private ScriptSession BuildSession(bool installBeforeLoad = false)
+        {
+            var session = new ScriptSession { Engine = UnityApiSurface.CreateEngine() };
+            if (installBeforeLoad)
+                _session = session;
+
+            RegisterFeatherApi(session);
 
 #if UNITY_EDITOR
-            // Project Assets are source of truth in Editor. Loading Resources first
-            // would pin stale build copies (e.g. legacy .js.txt) and skip the real scripts.
-            LoadScriptsFromProject();
+            if (!installBeforeLoad)
+                ValidateRequiredAssets(session);
+            LoadScriptsFromProject(session);
 #else
-            LoadScriptsFromPlayerManifest();
-            LoadScriptsFromResources();
+            LoadScriptsFromPlayerManifest(session);
+            LoadScriptsFromResources(session);
 #endif
 
-            LoadRuntimeRegisteredScripts();
-            FeatherSettings.Log($"Loaded {LoadedScripts.Count} JavaScript classes");
+            LoadRuntimeRegisteredScripts(session);
+            return session;
+        }
+
+        private bool TryReloadEngine(bool reloadHosts = false)
+        {
+            if (_reloadingHosts)
+                return false;
+
+            _reloadingHosts = true;
+            _preparingSession = true;
+            try
+            {
+                ScriptSession candidate;
+                try
+                {
+                    candidate = BuildSession();
+                }
+                catch (Exception error)
+                {
+                    Debug.LogError($"[Feather] Could not prepare a replacement session: {FormatJsDiagnostic(error)}", this);
+                    return false;
+                }
+                if (candidate.HasErrors)
+                {
+                    Debug.LogWarning("[Feather] Reload cancelled. The previous JavaScript session is still running.");
+                    return false;
+                }
+
+                var hosts = reloadHosts
+                    ? FindHosts(includeInactive: true)
+                    : Array.Empty<JavaScriptBehaviour>();
+                InvalidateHosts(hosts);
+                _session = candidate;
+                _preparingSession = false;
+                ActivateHosts(hosts);
+                FeatherSettings.Log($"Loaded {LoadedScripts.Count} JavaScript classes");
+                return true;
+            }
+            finally
+            {
+                _reloadingHosts = false;
+                _preparingSession = false;
+            }
         }
 
         /// <summary>
@@ -88,6 +152,9 @@ namespace Feather
         /// </summary>
         public string RegisterScript(string source, string assetName = null, bool replace = false)
         {
+            if (_preparingSession)
+                return null;
+
             if (string.IsNullOrWhiteSpace(source))
             {
                 Debug.LogError("[Feather] RegisterScript: source is empty.");
@@ -120,24 +187,20 @@ namespace Feather
             {
                 var hadPreviousOverride = _runtimeScripts.TryGetValue(className, out var previousSource);
                 _runtimeScripts[className] = source;
-                RebuildEngineAndLoadAll();
-                var replaced = LoadedScripts.ContainsKey(className);
+                var replaced = TryReloadEngine(Application.isPlaying);
                 if (!replaced)
                 {
                     if (hadPreviousOverride)
                         _runtimeScripts[className] = previousSource;
                     else
                         _runtimeScripts.Remove(className);
-                    RebuildEngineAndLoadAll();
                 }
-                if (Application.isPlaying)
-                    ReloadAllHosts();
                 return replaced ? className : null;
             }
 
             var wasUnloaded = _unloadedScripts.Remove(className);
             var displayName = string.IsNullOrEmpty(assetName) ? className : assetName;
-            var registered = LoadScriptFromText(displayName, source, displayName, null);
+            var registered = LoadScriptFromText(_session, displayName, source, displayName);
             if (registered != null)
             {
                 _runtimeScripts[className] = source;
@@ -211,116 +274,68 @@ namespace Feather
             return bundle;
         }
 
-        private void LoadRuntimeRegisteredScripts()
+        private void LoadRuntimeRegisteredScripts(ScriptSession session)
         {
-            if (_runtimeScripts.Count == 0) return;
-            foreach (var kv in _runtimeScripts)
+            foreach (var kv in _runtimeScripts.ToArray())
             {
-                if (LoadedScripts.ContainsKey(kv.Key)) continue;
-                LoadScriptFromText(kv.Key, kv.Value, "runtime:" + kv.Key, null);
+                if (session.Scripts.ContainsKey(kv.Key) || !session.AttemptedOverrides.Add(kv.Key))
+                    continue;
+                LoadScriptFromText(session, kv.Key, kv.Value, "runtime:" + kv.Key);
             }
         }
 
         public void ReloadScript(JavaScript scriptAsset)
         {
-            if (scriptAsset == null) return;
-
-            FeatherSettings.Log($"Hot-reload triggered by {scriptAsset.name} — recreating JS engine");
-            RebuildEngineAndLoadAll();
-            ReloadAllHosts();
+            if (scriptAsset != null)
+                ReloadAllScripts();
         }
 
         public void ReloadAllScripts()
         {
-            Debug.Log("[Feather] Reloading all JavaScript files (engine recreate)...");
-            RebuildEngineAndLoadAll();
-            ReloadAllHosts();
-            Debug.Log($"[Feather] Reloaded {LoadedScripts.Count} JavaScript classes");
+            if (TryReloadEngine(reloadHosts: true))
+                Debug.Log($"[Feather] Reloaded {LoadedScripts.Count} JavaScript classes.");
         }
 
-        private static void ReloadAllHosts()
+        private void ReloadAllHosts()
         {
-            var all = FindObjectsByType<JavaScriptBehaviour>(FindObjectsInactive.Include);
-            // Drop every instance first so peer EnsureJsInstance cannot resurrect a stale engine object
-            foreach (var sb in all)
-            {
-                if (sb != null)
-                    sb.InvalidateJsInstance();
-            }
-            foreach (var sb in all)
-            {
-                if (sb != null && sb.script != null)
-                    sb.RunReloadLifecycle();
-            }
+            if (_reloadingHosts)
+                return;
+            var hosts = FindHosts(includeInactive: true);
+            InvalidateHosts(hosts);
+            ActivateHosts(hosts);
         }
 
-        public static string FormatJsException(Exception ex, JavaScript asset)
+        private static void InvalidateHosts(JavaScriptBehaviour[] hosts)
         {
-            if (ex == null) return "Unknown error";
+            foreach (var host in hosts)
+                if (host != null)
+                    host.InvalidateJsInstance();
+        }
 
-            var path = asset != null ? asset.name : "script";
-#if UNITY_EDITOR
-            if (asset != null)
-            {
-                var p = UnityEditor.AssetDatabase.GetAssetPath(asset);
-                if (!string.IsNullOrEmpty(p)) path = p;
-            }
+        private static void ActivateHosts(JavaScriptBehaviour[] hosts)
+        {
+            foreach (var host in hosts)
+                if (host != null && host.script != null)
+                    host.RunReloadLifecycle();
+        }
+
+        private static JavaScriptBehaviour[] FindHosts(bool includeInactive)
+        {
+            var inactive = includeInactive ? FindObjectsInactive.Include : FindObjectsInactive.Exclude;
+#if UNITY_6000_5_OR_NEWER
+            return FindObjectsByType<JavaScriptBehaviour>(inactive);
+#else
+            return FindObjectsByType<JavaScriptBehaviour>(inactive, FindObjectsSortMode.None);
 #endif
-
-            var type = ex.GetType();
-            if (type.Name == "JavaScriptException" || type.Name == "ParserException")
-            {
-                try
-                {
-                    // Jint 3.1+: prefer JavaScriptStackTrace (Location is a by-ref and fails via reflection)
-                    var stackProp = type.GetProperty("JavaScriptStackTrace");
-                    if (stackProp?.GetValue(ex) is string jsStack &&
-                        TryParseJsStackLocation(jsStack, out var stackLine, out var stackCol))
-                        return $"{path}:{stackLine}:{stackCol} {ex.Message}";
-
-                    var lineNumber = type.GetProperty("LineNumber")?.GetValue(ex);
-                    var column = type.GetProperty("Column")?.GetValue(ex);
-                    if (lineNumber is int ln && ln > 0)
-                        return $"{path}:{ln}:{column ?? 0} {ex.Message}";
-                }
-                catch
-                {
-                    // fall through
-                }
-            }
-
-            if (ex.InnerException != null && ex.InnerException != ex)
-                return FormatJsException(ex.InnerException, asset);
-
-            return $"{path}: {ex.Message}";
         }
 
-        private static bool TryParseJsStackLocation(string jsStack, out int line, out int col)
-        {
-            line = 0;
-            col = 0;
-            if (string.IsNullOrEmpty(jsStack)) return false;
-
-            foreach (var raw in jsStack.Split('\n'))
-            {
-                var frame = raw.Trim();
-                if (frame.Length == 0) continue;
-                var m = JsStackFrameRegex.Match(frame);
-                if (!m.Success) continue;
-                if (!int.TryParse(m.Groups["line"].Value, out line)) continue;
-                int.TryParse(m.Groups["col"].Value, out col);
-                if (line > 0) return true;
-            }
-            return false;
-        }
-
-        private object RequireScript(string path)
+        private object RequireScript(ScriptSession session, string path)
         {
             if (string.IsNullOrEmpty(path))
                 throw new Exception("Feather.require: path is empty");
 
             var cacheKey = path.Replace("\\", "/");
-            if (_requireCache.TryGetValue(cacheKey, out var cached))
+            if (session.RequireCache.TryGetValue(cacheKey, out var cached))
                 return cached;
 
             var resourcesPath = cacheKey;
@@ -339,8 +354,10 @@ namespace Feather
                 {
                     try
                     {
-                        Engine.Execute(textAsset.text);
-                        _requireCache[cacheKey] = true;
+                        var sourcePath = FormatAssetPath(textAsset);
+                        session.Engine.Execute(textAsset.text, sourcePath);
+                        session.RequiredPaths.Add(sourcePath);
+                        session.RequireCache[cacheKey] = true;
                         return true;
                     }
                     catch (Exception ex)
@@ -375,8 +392,10 @@ namespace Feather
 
             try
             {
-                Engine.Execute(asset.text);
-                _requireCache[cacheKey] = true;
+                var sourcePath = FormatAssetPath(asset);
+                session.Engine.Execute(asset.text, sourcePath);
+                session.RequiredPaths.Add(sourcePath);
+                session.RequireCache[cacheKey] = true;
                 return true;
             }
             catch (Exception ex)
@@ -385,71 +404,122 @@ namespace Feather
             }
         }
 
-        private void LoadScriptsFromResources()
+        private void LoadScriptsFromResources(ScriptSession session)
         {
             foreach (var s in Resources.LoadAll<JavaScript>("Scripts"))
-                LoadScript(s);
+                LoadScript(session, s);
             foreach (var s in Resources.LoadAll<JavaScript>("Feather/Scripts"))
-                LoadScript(s);
+                LoadScript(session, s);
 
             // Legacy TextAsset copies from older build collect
             foreach (var s in Resources.LoadAll<TextAsset>("Feather/Scripts"))
-                LoadScriptFromText(s.name, s.text, s.name);
+                LoadScriptFromText(session, s.name, s.text, s.name);
         }
 
-        private void LoadScriptsFromPlayerManifest()
+        private void LoadScriptsFromPlayerManifest(ScriptSession session)
         {
             var manifest = Resources.Load<ScriptManifest>("Feather/ScriptManifest");
             if (manifest == null || manifest.scripts == null) return;
             foreach (var s in manifest.scripts)
             {
-                if (s != null) LoadScript(s);
+                if (s != null) LoadScript(session, s);
             }
         }
 
 #if UNITY_EDITOR
-        private void LoadScriptsFromProject()
+        private void ValidateRequiredAssets(ScriptSession session)
+        {
+            foreach (var path in _session.RequiredPaths)
+            {
+                if (!path.StartsWith("Assets/", StringComparison.Ordinal) &&
+                    !path.StartsWith("Packages/", StringComparison.Ordinal))
+                    continue;
+
+                var asset = UnityEditor.AssetDatabase.LoadMainAssetAtPath(path);
+                var source = asset switch
+                {
+                    JavaScript javaScript => javaScript.text,
+                    TextAsset text => text.text,
+                    _ => null
+                };
+                if (source == null)
+                    continue;
+
+                try
+                {
+                    Analyzer.ParseScript(source);
+                }
+                catch (Esprima.ParserException error)
+                {
+                    session.HasErrors = true;
+                    Debug.LogError($"[Feather] Failed to parse required script {FormatException(error, path, true)}", asset);
+                }
+            }
+        }
+
+        private void LoadScriptsFromProject(ScriptSession session)
         {
             var guids = UnityEditor.AssetDatabase.FindAssets("t:JavaScript", new[] { "Assets" });
-            foreach (var guid in guids)
+            var paths = guids.Select(UnityEditor.AssetDatabase.GUIDToAssetPath).OrderBy(path => path, StringComparer.Ordinal);
+            var classPaths = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var path in paths)
             {
-                var path = UnityEditor.AssetDatabase.GUIDToAssetPath(guid);
-                if (!(path.EndsWith(".js") || path.EndsWith(".jsu") || path.EndsWith(".jsfeather")))
+                var extension = System.IO.Path.GetExtension(path).ToLowerInvariant();
+                if (extension is not (".js" or ".jsu" or ".jsfeather"))
                     continue;
+
                 var asset = UnityEditor.AssetDatabase.LoadAssetAtPath<JavaScript>(path);
-                if (asset == null) continue;
-                var className = GetScriptClassName(asset);
-                if (!LoadedScripts.ContainsKey(className))
-                    LoadScript(asset);
+                if (asset == null)
+                    continue;
+
+                if (asset.ExtendsJsBehaviour && classPaths.TryGetValue(asset.ClassName, out var existingPath))
+                {
+                    session.HasErrors = true;
+                    Debug.LogError($"[Feather] Duplicate JavaScript class '{asset.ClassName}' in {path} and {existingPath}.", asset);
+                    continue;
+                }
+                if (asset.ExtendsJsBehaviour)
+                    classPaths.Add(asset.ClassName, path);
+
+                LoadScript(session, asset);
             }
         }
 #endif
 
-        private void LoadScript(JavaScript scriptAsset)
+        private void LoadScript(ScriptSession session, JavaScript scriptAsset)
         {
-            if (scriptAsset == null) return;
-            LoadScriptFromText(scriptAsset.name, scriptAsset.text, FormatAssetPath(scriptAsset), scriptAsset);
+            if (scriptAsset != null)
+                LoadScriptFromText(session, scriptAsset.name, scriptAsset.text, FormatAssetPath(scriptAsset), scriptAsset);
         }
 
-        private string LoadScriptFromText(string assetName, string body, string displayPath, JavaScript scriptAsset = null)
+        private string LoadScriptFromText(ScriptSession session, string assetName, string body, string displayPath,
+            JavaScript scriptAsset = null)
         {
             try
             {
-                if (!Analyzer.TryAnalyze(body, out var scriptMeta, out var error))
+                ScriptMeta scriptMeta;
+                string error;
+                var analyzed = scriptAsset != null
+                    ? scriptAsset.TryGetMetadata(out scriptMeta, out error)
+                    : Analyzer.TryAnalyze(body, out scriptMeta, out error);
+                if (!analyzed || !Analyzer.HasJSBehaviour(scriptMeta))
                 {
-                    Debug.LogError($"[Feather] Failed to analyze {displayPath}: {error}");
+                    // Helper scripts are executed by require, not as behaviours.
+                    var expectedBehaviour = scriptAsset == null || _session.AssetPaths.Contains(displayPath) ||
+                        _session.Assets.ContainsValue(scriptAsset) ||
+                        (!analyzed && error != Analyzer.NoClassDeclarationError && body.Contains("jsBehaviour"));
+                    if (expectedBehaviour)
+                    {
+                        session.HasErrors = true;
+                        var reason = analyzed ? "The script no longer declares a jsBehaviour." : error;
+                        Debug.LogError($"[Feather] Failed to load {displayPath}: {reason}", scriptAsset);
+                    }
                     return null;
                 }
-
-                if (!Analyzer.HasJSBehaviour(scriptMeta))
-                    return null;
 
                 var className = scriptMeta.Class.Name;
-                if (_unloadedScripts.Contains(className))
-                {
-                    FeatherSettings.LogScriptLoad($"Skip unloaded class {className} from {assetName}");
+                if (_unloadedScripts.Contains(className) || session.Scripts.ContainsKey(className))
                     return null;
-                }
 
 #if UNITY_EDITOR
                 var fileName = assetName.Contains('.') ? assetName.Split('.')[0] : assetName;
@@ -461,30 +531,36 @@ namespace Feather
                 }
 #endif
 
-                if (LoadedScripts.ContainsKey(className))
+                var sourcePath = displayPath;
+                if (scriptAsset != null && _runtimeScripts.TryGetValue(className, out var runtimeSource) && body != runtimeSource)
                 {
-                    FeatherSettings.LogScriptLoad($"Skip duplicate class {className} from {assetName}");
-                    return null;
+                    sourcePath = "runtime:" + className;
+                    if (!session.AttemptedOverrides.Add(className))
+                        return null;
+                    body = runtimeSource;
+                    if (!Analyzer.TryAnalyze(body, out scriptMeta, out var overrideError))
+                    {
+                        session.HasErrors = true;
+                        Debug.LogError($"[Feather] Failed to analyze runtime override '{className}': {overrideError}");
+                        return null;
+                    }
                 }
 
-                // Execute the override in the original script's load position.
-                if (_runtimeScripts.TryGetValue(className, out var runtimeSource) && body != runtimeSource)
-                    return LoadScriptFromText(className, runtimeSource, "runtime:" + className);
-
-                Engine.Execute(body);
-                LoadedScripts.Add(className, scriptMeta);
-                _scriptContents[className] = body;
+                session.Engine.Execute(body, sourcePath);
+                session.Scripts.Add(className, scriptMeta);
+                session.Contents[className] = body;
                 if (scriptAsset != null)
-                    _scriptAssets[className] = scriptAsset;
+                {
+                    session.Assets[className] = scriptAsset;
+                    session.AssetPaths.Add(displayPath);
+                }
                 FeatherSettings.LogScriptLoad($"Loaded {className} from {assetName}");
                 return className;
             }
             catch (Exception ex)
             {
-                if (scriptAsset != null)
-                    Debug.LogError($"[Feather] Failed to load {FormatJsException(ex, scriptAsset)}");
-                else
-                    Debug.LogError($"[Feather] Failed to load {displayPath}: {ex.Message}");
+                session.HasErrors = true;
+                Debug.LogError($"[Feather] Failed to load {FormatException(ex, displayPath, true)}", scriptAsset);
                 return null;
             }
         }
@@ -493,16 +569,12 @@ namespace Feather
         {
             if (!string.IsNullOrEmpty(scriptAsset.ClassName))
                 return scriptAsset.ClassName;
-            try
-            {
-                if (Analyzer.TryAnalyze(scriptAsset.text, out var meta, out _) && meta?.Class != null)
-                    return meta.Class.Name;
-            }
-            catch { /* ignore */ }
+            if (scriptAsset.TryGetMetadata(out var meta, out _) && meta.Class != null)
+                return meta.Class.Name;
             return scriptAsset.name.Split('.')[0];
         }
 
-        private static string FormatAssetPath(JavaScript asset)
+        private static string FormatAssetPath(UnityEngine.Object asset)
         {
 #if UNITY_EDITOR
             var p = UnityEditor.AssetDatabase.GetAssetPath(asset);

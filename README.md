@@ -1,10 +1,12 @@
 # Feather - JavaScript Scripting for Unity
 
-[![Unity](https://img.shields.io/badge/Unity-6000.5%2B-blue)](https://unity3d.com)
+[![Unity](https://img.shields.io/badge/Unity-6-blue)](https://unity3d.com)
 [![JavaScript](https://img.shields.io/badge/JavaScript-ES6-yellow)](https://developer.mozilla.org/en-US/docs/Web/JavaScript)
 [![Jint](https://img.shields.io/badge/Runtime-Jint-green)](https://github.com/sebastienros/jint)
 
 Feather enables **JavaScript scripting in Unity** with IntelliSense, inspector fields like MonoBehaviours, and drag-and-drop `.js` components. No manual setup — add the UPM package, create a script, attach it.
+
+The package version is **2.0.0**. See the [Unity integration notes](docs/native-unity-integration.md) for implementation details and verification results.
 
 ## Install (UPM)
 
@@ -24,15 +26,16 @@ Or in `Packages/manifest.json`:
 }
 ```
 
-Optional: pin a tag/branch with `#v1.0.0` or `#main` after the path (e.g. `...?path=/Assets/Feather#main`).
+To select a Git revision, append an existing tag, branch, or commit after the path, such as `...?path=/Assets/Feather#main`.
 
 This repository is a Unity project used to develop Feather. The installable package is [`Assets/Feather`](Assets/Feather) (contains `package.json`); it is **not** under `Packages/`. The demo sample is `Assets/Feather/Samples~/Demo` — import it from Package Manager → Feather → Samples.
 
 ## Quick Start
 
-1. **Assets → Create → JavaScript Behaviour**
-2. Drag the `.js` onto a GameObject (or **Component → Feather → Add JavaScript…**)
-3. Press Play
+1. Select a GameObject and open **Component → Feather → Add JavaScript…**. Search for an existing behaviour or choose **Create and Add…**.
+2. Press Play.
+
+You can also create a script through **Assets → Create → JavaScript Behaviour** and drag it onto the GameObject in the Hierarchy, Inspector, or Scene view.
 
 `RuntimeStarter` creates a persistent `FeatherRuntime` before the first scene loads. IntelliSense (`jsconfig.json`, `Unity*.d.ts`, `Feather.d.ts`) is generated automatically on first load.
 
@@ -63,7 +66,8 @@ Prefer **class name == file name** (same as C#).
 - **Direct `.js` components** — drag onto GameObjects like scripts
 - **Inspector fields** — `@Public` + typed markers (`= MeshRenderer`, `= Coin`, `List(GameObject)`)
 - **IntelliSense** — auto-generated; regenerate in **Project Settings → Feather**
-- **Hot reload** — script changes recreate the JS engine in Play Mode (editor)
+- **Hot reload** — a valid save in Play Mode recreates JavaScript instances from serialized Inspector values. If validation fails, the current session keeps running.
+- **Console navigation** — click a JavaScript source location in a Console error to open the originating file, line, and column.
 - **Generator coroutines** — `this.startCoroutine(this.myGenerator())` with `yield null` / seconds
 - **Helpers** — `invoke`, `invokeRepeating`, `startCoroutine`, `this.wait` / `this.nextFrame`, `Feather.require`, `Feather.findBehaviour(s)`
 - **Player builds** — scripts collected automatically on build
@@ -86,6 +90,18 @@ Only `@Public` fields appear in the Inspector.
 ```
 
 **JS behaviour refs:** `@Public other = Coin` — Inspector slot filtered to that class; runtime injects the peer JS instance.
+
+### Editing fields and events
+
+- Select GameObjects with the same JavaScript behaviour to edit common fields together. Unity shows mixed values when the selections differ.
+- To rename a field while preserving its serialized value and prefab overrides, declare the old name with `@FormerlySerializedAs`. Keep the same field type and list shape.
+
+  ```javascript
+  @Public @FormerlySerializedAs("speed") moveSpeed = 5.0;
+  ```
+
+- Use **Reset JavaScript Fields** in the component menu to restore the current script defaults.
+- For a `UnityEvent` field, expand **Add JavaScript Listener**, select the target GameObject, and choose a parameterless JavaScript method. Existing UnityEvent listeners remain usable.
 
 **Operators:** JS has no C# overloads — use `Color.multiply(a, b)`, `Vector3.add(a, b)`, etc.
 
@@ -183,6 +199,7 @@ Registered scripts persist across engine rebuilds for the session. Prefabs must 
 ## Requirements
 
 - Unity 6 (project targets 6000.5)
+- Editor checks covered Unity 6000.2.9f1 and 6000.5.9f1. Player checks covered macOS Mono. Unity 6000.0 and IL2CPP remain unverified.
 - IDE with TypeScript/JavaScript support (Cursor / VS Code recommended)
 
 ## Honest limits

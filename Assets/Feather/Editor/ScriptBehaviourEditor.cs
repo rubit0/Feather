@@ -9,20 +9,29 @@ using UnityEngine.UI;
 namespace Feather.Editor
 {
     [CustomEditor(typeof(JavaScriptBehaviour))]
-    public class JavaScriptBehaviourEditor : UnityEditor.Editor
+    [CanEditMultipleObjects]
+    public partial class JavaScriptBehaviourEditor : UnityEditor.Editor
     {
         private ScriptMeta _cachedScriptMeta;
-        private string _cachedHash;
+        private readonly JavaScriptEventDrawer _eventDrawer = new JavaScriptEventDrawer();
         private string _analyzeError;
         private bool _nameMismatch;
 
         public override void OnInspectorGUI()
         {
             var behaviour = (JavaScriptBehaviour)target;
+            var hosts = targets.Cast<JavaScriptBehaviour>().ToArray();
+            serializedObject.Update();
 
             using (new EditorGUI.DisabledScope(true))
             {
-                EditorGUILayout.ObjectField("Script", behaviour.script, typeof(JavaScript), false);
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("script"));
+            }
+
+            if (hosts.Any(host => host.script != behaviour.script))
+            {
+                EditorGUILayout.HelpBox("Select behaviours that use the same script to edit their fields together.", MessageType.Info);
+                return;
             }
 
             if (behaviour.script == null)
@@ -46,26 +55,30 @@ namespace Feather.Editor
                     MessageType.Warning);
             }
 
-            if (_cachedScriptMeta != null && behaviour.properties != null)
+            if (GUILayout.Button($"Open {_cachedScriptMeta.Class.Name}"))
+                FeatherOpenAssetHandler.TryOpenJavaScript(behaviour.script);
+
+            var outOfDate = hosts.Where(host => ScriptFieldSync.NeedsSync(host, _cachedScriptMeta)).ToArray();
+            if (outOfDate.Length > 0 && GUILayout.Button("Synchronize Fields"))
             {
-                DrawNativePropertyFields(behaviour);
+                Undo.RecordObjects(outOfDate, "Synchronize JavaScript Fields");
+                foreach (var host in outOfDate)
+                {
+                    ScriptFieldSync.Sync(host, host.script);
+                    EditorUtility.SetDirty(host);
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(host);
+                }
             }
 
-            if (GUI.changed)
-                EditorUtility.SetDirty(target);
+            DrawNativePropertyFields(hosts);
         }
 
         private void EnsureCache(JavaScriptBehaviour behaviour)
         {
-            var hash = $"{behaviour.script.GetEntityId()}:{behaviour.script.text.GetHashCode()}";
-            if (_cachedScriptMeta != null && _cachedHash == hash)
-                return;
-
-            _cachedHash = hash;
             _analyzeError = null;
             _nameMismatch = false;
 
-            if (!Analyzer.TryAnalyze(behaviour.script.text, out _cachedScriptMeta, out _analyzeError))
+            if (!behaviour.script.TryGetMetadata(out _cachedScriptMeta, out _analyzeError))
             {
                 _cachedScriptMeta = null;
                 return;
@@ -78,101 +91,79 @@ namespace Feather.Editor
             }
 
             _nameMismatch = !Analyzer.ClassNameMatchesAsset(_cachedScriptMeta, behaviour.script.name);
-
-            // Sync if properties changed
-            if (HasPropertiesChanged(_cachedScriptMeta, behaviour))
-            {
-                Undo.RecordObject(behaviour, "Sync script properties");
-                ScriptFieldSync.Sync(behaviour, behaviour.script, applyDefaults: true);
-            }
         }
 
-        private static bool HasPropertiesChanged(ScriptMeta meta, JavaScriptBehaviour behaviour)
-        {
-            var expected = meta.Class.Properties;
-            var current = behaviour.properties ?? System.Array.Empty<JavaScriptBehaviour.BridgeProperties>();
-            if (expected.Count != current.Length) return true;
-            for (var i = 0; i < expected.Count; i++)
-            {
-                var e = expected[i];
-                var c = current.FirstOrDefault(p => p.name == e.Name);
-                if (c == null) return true;
-                if (c.isList != e.IsArray) return true;
-                if (c.kind != JavaScriptBehaviour.KindFromAnalysis(e)) return true;
-            }
-            return false;
-        }
-
-        private void DrawNativePropertyFields(JavaScriptBehaviour behaviour)
+        private void DrawNativePropertyFields(JavaScriptBehaviour[] hosts)
         {
             var so = serializedObject;
             so.Update();
             var propertiesProperty = so.FindProperty("properties");
-            if (propertiesProperty == null || propertiesProperty.arraySize == 0)
+            if (propertiesProperty == null)
                 return;
 
+            var slots = new Dictionary<(string Name, int Kind, bool IsList), int>();
             for (var i = 0; i < propertiesProperty.arraySize; i++)
             {
                 var element = propertiesProperty.GetArrayElementAtIndex(i);
-                var name = element.FindPropertyRelative("name").stringValue;
+                var name = element.FindPropertyRelative("name");
+                var kind = element.FindPropertyRelative("kind");
+                var isList = element.FindPropertyRelative("isList");
+                if (!name.hasMultipleDifferentValues && !string.IsNullOrEmpty(name.stringValue) &&
+                    !kind.hasMultipleDifferentValues && !isList.hasMultipleDifferentValues)
+                    slots.TryAdd((name.stringValue, kind.enumValueIndex, isList.boolValue), i);
+            }
+
+            foreach (var meta in _cachedScriptMeta.Class.Properties)
+            {
+                var key = (meta.Name, (int)JavaScriptBehaviour.KindFromAnalysis(meta), meta.IsArray);
+                if (so.isEditingMultipleObjects && (!slots.ContainsKey(key) || (meta.IsArray && meta.Decorator != "UnityEvent")))
+                {
+                    DrawFieldAcrossLayouts(hosts, meta);
+                    continue;
+                }
+
+                if (!slots.TryGetValue(key, out var index))
+                    continue;
+
+                var element = propertiesProperty.GetArrayElementAtIndex(index);
                 var kind = (JavaScriptBehaviour.BridgeKind)element.FindPropertyRelative("kind").enumValueIndex;
                 var isList = element.FindPropertyRelative("isList").boolValue;
-                var meta = GetPropertyMeta(name);
-                var display = MakeDisplayName(name);
-                var label = new GUIContent(display, meta?.Tooltip);
-                var decorator = meta?.Decorator ?? GetDecorator(name);
+                var display = MakeDisplayName(meta.Name);
+                var label = new GUIContent(display, meta.Tooltip);
+                var decorator = meta.Decorator;
 
-                if (meta != null)
-                {
-                    if (meta.HasSpace)
-                        EditorGUILayout.Space(meta.SpacePixels);
-                    if (!string.IsNullOrEmpty(meta.Header))
-                        EditorGUILayout.LabelField(meta.Header, EditorStyles.boldLabel);
-                }
+                DrawFieldSpacing(meta);
 
                 EditorGUI.BeginChangeCheck();
 
                 if (isList)
                 {
-                    DrawListPropertyField(element, label, decorator, meta);
+                    DrawListPropertyField(element, label, decorator, meta, index);
                 }
                 else
                 {
                     switch (kind)
                     {
                         case JavaScriptBehaviour.BridgeKind.Float:
-                            DrawFloatField(element, label, meta);
-                            break;
                         case JavaScriptBehaviour.BridgeKind.Int:
-                            DrawIntField(element, label, meta);
+                        case JavaScriptBehaviour.BridgeKind.String:
+                        case JavaScriptBehaviour.BridgeKind.Color:
+                            DrawCustomValue(element, label, kind, meta);
                             break;
                         case JavaScriptBehaviour.BridgeKind.Bool:
-                            element.FindPropertyRelative("boolValue").boolValue =
-                                EditorGUILayout.Toggle(label, element.FindPropertyRelative("boolValue").boolValue);
-                            break;
-                        case JavaScriptBehaviour.BridgeKind.String:
-                            DrawStringField(element, label, meta);
+                            EditorGUILayout.PropertyField(element.FindPropertyRelative("boolValue"), label);
                             break;
                         case JavaScriptBehaviour.BridgeKind.Vector2:
-                            element.FindPropertyRelative("vector2Value").vector2Value =
-                                EditorGUILayout.Vector2Field(label, element.FindPropertyRelative("vector2Value").vector2Value);
+                            EditorGUILayout.PropertyField(element.FindPropertyRelative("vector2Value"), label);
                             break;
                         case JavaScriptBehaviour.BridgeKind.Vector3:
-                            element.FindPropertyRelative("vector3Value").vector3Value =
-                                EditorGUILayout.Vector3Field(label, element.FindPropertyRelative("vector3Value").vector3Value);
+                            EditorGUILayout.PropertyField(element.FindPropertyRelative("vector3Value"), label);
                             break;
                         case JavaScriptBehaviour.BridgeKind.Vector4:
-                            element.FindPropertyRelative("vector4Value").vector4Value =
-                                EditorGUILayout.Vector4Field(label, element.FindPropertyRelative("vector4Value").vector4Value);
-                            break;
-                        case JavaScriptBehaviour.BridgeKind.Color:
-                            DrawColorField(element, label, meta);
+                            EditorGUILayout.PropertyField(element.FindPropertyRelative("vector4Value"), label);
                             break;
                         case JavaScriptBehaviour.BridgeKind.UnityEvent:
-                            EditorGUILayout.PropertyField(element.FindPropertyRelative("unityEvent"), label);
-                            EditorGUILayout.HelpBox(
-                                "To call a JS method: add this JavaScriptBehaviour, choose CallJsMethod (string), and pass the method name — or use InvokeJs0–3 mapped to OnJsEvent/OnJsEvent1–3.",
-                                MessageType.None);
+                            _eventDrawer.Draw(element.FindPropertyRelative("unityEvent"), label, index);
                             break;
                         default:
                             DrawUnityObjectField(element, label, decorator, meta);
@@ -185,7 +176,7 @@ namespace Feather.Editor
                     element.FindPropertyRelative("hasSerializedValue").boolValue = true;
                 }
 
-                if (meta is { Required: true } && IsRequiredMissing(element, kind, isList, decorator))
+                if (!so.isEditingMultipleObjects && meta is { Required: true } && IsRequiredMissing(element, kind, isList, decorator))
                 {
                     EditorGUILayout.HelpBox($"{display} is required.", MessageType.Warning);
                 }
@@ -194,140 +185,77 @@ namespace Feather.Editor
             so.ApplyModifiedProperties();
         }
 
-        private void DrawFloatField(SerializedProperty element, GUIContent label, Analysis.Property meta)
+        private static void DrawFieldSpacing(Analysis.Property meta)
         {
-            var prop = element.FindPropertyRelative("floatValue");
-            var value = prop.floatValue;
-            if (meta is { HasRange: true })
-                value = EditorGUILayout.Slider(label, value, meta.RangeMin, meta.RangeMax);
-            else
-                value = EditorGUILayout.FloatField(label, value);
-            prop.floatValue = ClampFloat(value, meta);
+            if (meta.HasSpace)
+                EditorGUILayout.Space(meta.SpacePixels);
+            if (!string.IsNullOrEmpty(meta.Header))
+                EditorGUILayout.LabelField(meta.Header, EditorStyles.boldLabel);
         }
 
-        private void DrawIntField(SerializedProperty element, GUIContent label, Analysis.Property meta)
+        private static void DrawCustomValue(SerializedProperty element, GUIContent label,
+            JavaScriptBehaviour.BridgeKind kind, Analysis.Property field)
         {
-            var prop = element.FindPropertyRelative("intValue");
-            var value = prop.intValue;
-            if (meta is { LayerField: true })
-                value = EditorGUILayout.LayerField(label, value);
-            else if (meta is { HasRange: true })
-                value = EditorGUILayout.IntSlider(label, value, Mathf.RoundToInt(meta.RangeMin), Mathf.RoundToInt(meta.RangeMax));
-            else
-                value = EditorGUILayout.IntField(label, value);
-            prop.intValue = ClampInt(value, meta);
-        }
-
-        private void DrawStringField(SerializedProperty element, GUIContent label, Analysis.Property meta)
-        {
-            var prop = element.FindPropertyRelative("stringValue");
-            if (meta is { TagField: true })
+            var property = element.FindPropertyRelative(GetValueMember(kind, false, null));
+            if (kind == JavaScriptBehaviour.BridgeKind.Color && !field.HasColorUsage)
             {
-                prop.stringValue = EditorGUILayout.TagField(label, prop.stringValue);
+                EditorGUILayout.PropertyField(property, label);
                 return;
             }
 
-            if (meta is { TextArea: true })
-            {
-                EditorGUILayout.PrefixLabel(label);
-                prop.stringValue = EditorGUILayout.TextArea(prop.stringValue, GUILayout.MinHeight(60));
-                return;
-            }
-
-            if (meta is { Multiline: true })
-            {
-                var lines = Mathf.Max(2, meta.MultilineLines);
-                EditorGUILayout.PrefixLabel(label);
-                prop.stringValue = EditorGUILayout.TextArea(prop.stringValue, GUILayout.MinHeight(EditorGUIUtility.singleLineHeight * lines));
-                return;
-            }
-
-            prop.stringValue = EditorGUILayout.TextField(label, prop.stringValue);
-        }
-
-        private void DrawColorField(SerializedProperty element, GUIContent label, Analysis.Property meta)
-        {
-            var prop = element.FindPropertyRelative("colorValue");
-            if (meta is { HasColorUsage: true })
-                prop.colorValue = EditorGUILayout.ColorField(label, prop.colorValue, true, meta.ColorUsageShowAlpha, meta.ColorUsageHdr);
-            else
-                prop.colorValue = EditorGUILayout.ColorField(label, prop.colorValue);
+            var rect = EditorGUILayout.GetControlRect(true, GetControlHeight(kind, field));
+            using var scope = new EditorGUI.PropertyScope(rect, label, property);
+            EditorGUI.BeginChangeCheck();
+            var value = DrawValue(rect, scope.content, property, kind, field);
+            if (EditorGUI.EndChangeCheck())
+                property.boxedValue = value;
         }
 
         private void DrawUnityObjectField(SerializedProperty element, GUIContent label, string decorator, Analysis.Property meta)
         {
-            var allowScene = meta == null || !meta.AssetsOnly;
-            if (decorator == "GameObject")
-            {
-                var goProp = element.FindPropertyRelative("gameObject");
-                var next = EditorGUILayout.ObjectField(label, goProp.objectReferenceValue, typeof(GameObject), allowScene);
-                if (meta is { SceneObjectsOnly: true } && next != null && EditorUtility.IsPersistent(next))
-                    next = null;
-                goProp.objectReferenceValue = next;
-                return;
-            }
-
-            if (decorator == "JavaScriptBehaviour" || !string.IsNullOrEmpty(meta?.JsBehaviourClass))
-            {
-                DrawJsBehaviourField(element, label, meta, allowScene);
-                return;
-            }
-
-            var expectedType = GetUnityTypeFromDecorator(decorator) ?? typeof(Component);
-            if (typeof(Component).IsAssignableFrom(expectedType))
-            {
-                var compProp = element.FindPropertyRelative("component");
-                var current = compProp.objectReferenceValue as Component;
-                var next = EditorGUILayout.ObjectField(label, current, expectedType, allowScene) as Component;
-                if (meta is { SceneObjectsOnly: true } && next != null && EditorUtility.IsPersistent(next))
-                    next = null;
-                compProp.objectReferenceValue = next;
-            }
-            else
-            {
-                var objProp = element.FindPropertyRelative("gameObject");
-                // Non-component assets are project assets; Scene-only does not apply meaningfully
-                var assetAllowScene = meta is { SceneObjectsOnly: true };
-                var next = EditorGUILayout.ObjectField(label, objProp.objectReferenceValue, expectedType, assetAllowScene);
-                if (meta is { AssetsOnly: true } && next != null && !EditorUtility.IsPersistent(next))
-                    next = null;
-                objProp.objectReferenceValue = next;
-            }
+            var expectedType = GetUnityTypeFromDecorator(decorator);
+            var isComponent = typeof(Component).IsAssignableFrom(expectedType);
+            var value = element.FindPropertyRelative(isComponent ? "component" : "gameObject");
+            DrawObjectReference(value, label, expectedType, meta);
         }
 
-        private static void DrawJsBehaviourField(
-            SerializedProperty element, GUIContent label, Analysis.Property meta, bool allowScene)
+        private static void DrawObjectReference(SerializedProperty property, GUIContent label, System.Type expectedType, Analysis.Property meta)
         {
             var classFilter = meta?.JsBehaviourClass;
-            var fieldLabel = string.IsNullOrEmpty(classFilter)
-                ? label
-                : new GUIContent(label.text, string.IsNullOrEmpty(label.tooltip)
-                    ? $"JavaScriptBehaviour ({classFilter})"
-                    : label.tooltip);
+            if (!string.IsNullOrEmpty(classFilter) && string.IsNullOrEmpty(label.tooltip))
+                label = new GUIContent(label.text, $"JavaScript behaviour: {classFilter}");
 
-            var compProp = element.FindPropertyRelative("component");
-            var current = compProp.objectReferenceValue as JavaScriptBehaviour;
-            var next = EditorGUILayout.ObjectField(fieldLabel, current, typeof(JavaScriptBehaviour), allowScene)
-                as JavaScriptBehaviour;
-
-            if (meta is { SceneObjectsOnly: true } && next != null && EditorUtility.IsPersistent(next))
-                next = null;
-
-            if (next != null && !string.IsNullOrEmpty(classFilter) && !next.MatchesJsClass(classFilter))
+            var allowScene = meta is not { AssetsOnly: true } &&
+                !property.serializedObject.targetObjects.Any(EditorUtility.IsPersistent);
+            var rect = EditorGUILayout.GetControlRect();
+            using var scope = new EditorGUI.PropertyScope(rect, label, property);
+            if (!string.IsNullOrEmpty(classFilter))
             {
-                Debug.LogWarning(
-                    $"[Feather] '{label.text}' expects JS class '{classFilter}', " +
-                    $"got '{next.JsClassName ?? next.name}'. Assignment cleared.");
-                next = null;
+                JavaScriptReferencePicker.Draw(rect, scope.content, property, meta);
+                return;
             }
 
-            compProp.objectReferenceValue = next;
+            EditorGUI.BeginChangeCheck();
+            var next = EditorGUI.ObjectField(rect, scope.content, property.objectReferenceValue, expectedType, allowScene);
+            if (!EditorGUI.EndChangeCheck())
+                return;
+
+            if (!JavaScriptReferencePicker.CanAssignObject(next, property.serializedObject.targetObjects, meta))
+            {
+                WarnInvalidReference(label, property.serializedObject.targetObject);
+                return;
+            }
+
+            property.objectReferenceValue = next;
         }
 
-        private void DrawListPropertyField(SerializedProperty propertyElement, GUIContent label, string decoratorType, Analysis.Property meta)
+        private static void WarnInvalidReference(GUIContent label, UnityEngine.Object owner) =>
+            Debug.LogWarning($"[Feather] '{label.text}' cannot reference that object in the current scene, prefab stage, or asset context.", owner);
+
+        private void DrawListPropertyField(SerializedProperty propertyElement, GUIContent label, string decoratorType,
+            Analysis.Property meta, int slot)
         {
             var expectedType = GetUnityTypeFromDecorator(decoratorType) ?? typeof(UnityEngine.Object);
-            var allowScene = meta == null || !meta.AssetsOnly;
             SerializedProperty listProperty;
             if (decoratorType == "GameObject")
                 listProperty = propertyElement.FindPropertyRelative("gameObjectList");
@@ -342,26 +270,18 @@ namespace Feather.Editor
             if (!listProperty.isExpanded) return;
 
             EditorGUI.indentLevel++;
-            var newSize = EditorGUILayout.IntField("Size", listProperty.arraySize);
-            if (newSize != listProperty.arraySize)
-                listProperty.arraySize = newSize;
+            EditorGUILayout.PropertyField(listProperty.FindPropertyRelative("Array.size"), new GUIContent("Size"));
 
             for (var j = 0; j < listProperty.arraySize; j++)
             {
                 var element = listProperty.GetArrayElementAtIndex(j);
                 if (decoratorType == "UnityEvent")
                 {
-                    EditorGUILayout.PropertyField(element, new GUIContent($"Element {j}"));
+                    _eventDrawer.Draw(element, new GUIContent($"Element {j}"), slot, j);
                 }
                 else
                 {
-                    var next = EditorGUILayout.ObjectField(
-                        $"Element {j}", element.objectReferenceValue, expectedType, allowScene);
-                    if (meta is { SceneObjectsOnly: true } && next != null && EditorUtility.IsPersistent(next))
-                        next = null;
-                    if (meta is { AssetsOnly: true } && next != null && !EditorUtility.IsPersistent(next))
-                        next = null;
-                    element.objectReferenceValue = next;
+                    DrawObjectReference(element, new GUIContent($"Element {j}"), expectedType, meta);
                 }
             }
             EditorGUI.indentLevel--;
@@ -420,17 +340,6 @@ namespace Feather.Editor
             return t != null && typeof(Component).IsAssignableFrom(t);
         }
 
-        private Analysis.Property GetPropertyMeta(string propertyName)
-        {
-            return _cachedScriptMeta?.Class?.Properties?.FirstOrDefault(p => p.Name == propertyName);
-        }
-
-        private string GetDecorator(string propertyName)
-        {
-            var prop = GetPropertyMeta(propertyName);
-            return prop?.Decorator ?? "Component";
-        }
-
         private static string MakeDisplayName(string propertyName)
         {
             if (string.IsNullOrEmpty(propertyName)) return propertyName;
@@ -440,6 +349,9 @@ namespace Feather.Editor
 
         private static System.Type GetUnityTypeFromDecorator(string decorator)
         {
+            if (string.IsNullOrEmpty(decorator))
+                return typeof(Component);
+
             var builtIn = decorator switch
             {
                 "GameObject" => typeof(GameObject),

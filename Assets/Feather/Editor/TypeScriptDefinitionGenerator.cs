@@ -251,6 +251,7 @@ namespace Feather.Editor
             sb.AppendLine("declare function Range(min: number, max: number): PropertyDecorator;");
             sb.AppendLine("declare function Tooltip(text: string): PropertyDecorator;");
             sb.AppendLine("declare function Header(text: string): PropertyDecorator;");
+            sb.AppendLine("declare function FormerlySerializedAs(oldName: string): PropertyDecorator;");
             sb.AppendLine("declare function Space(pixels?: number): PropertyDecorator;");
             sb.AppendLine("declare const TextArea: PropertyDecorator;");
             sb.AppendLine("declare function Multiline(lines?: number): PropertyDecorator;");

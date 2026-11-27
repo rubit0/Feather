@@ -1,10 +1,13 @@
 {
   "name": "com.rubit0.feather",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "displayName": "Feather",
   "description": "JavaScript scripting for Unity with Jint — inspector fields, IntelliSense, hot reload, and drag-and-drop .js components.",
   "unity": "6000.0",
   "documentationUrl": "https://github.com/rubit0/Feather",
+  "dependencies": {
+    "com.unity.ugui": "2.0.0"
+  },
   "keywords": [
     "javascript",
     "js",

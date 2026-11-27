@@ -7,6 +7,11 @@ using UnityEditor.Callbacks;
 using UnityEditorInternal;
 using UnityEngine;
 using Debug = UnityEngine.Debug;
+#if UNITY_6000_5_OR_NEWER
+using AssetObjectId = UnityEngine.EntityId;
+#else
+using AssetObjectId = System.Int32;
+#endif
 
 namespace Feather.Editor
 {
@@ -15,15 +20,38 @@ namespace Feather.Editor
     /// Prefer Cursor/VS Code with the Unity project root as workspace (loads jsconfig.json).
     /// Opening only inside Rider's Unity/.sln context usually gives little/no JS IntelliSense.
     /// </summary>
+    [InitializeOnLoad]
     public static class FeatherOpenAssetHandler
     {
-        [OnOpenAsset(-100)]
-        public static bool OnOpenAsset(EntityId entityId, int line) => OnOpenAsset(entityId, line, 0);
+        static FeatherOpenAssetHandler()
+        {
+            EditorGUI.hyperLinkClicked += OpenConsoleSource;
+        }
+
+        private static void OpenConsoleSource(EditorWindow window, HyperLinkClickedEventArgs args)
+        {
+            var data = args.hyperLinkData;
+            if (!data.TryGetValue("featherFile", out var file) ||
+                !data.TryGetValue("featherLine", out var lineValue) || !int.TryParse(lineValue, out var line))
+                return;
+
+            var path = Uri.UnescapeDataString(file);
+            var asset = AssetDatabase.LoadMainAssetAtPath(path);
+            if (asset == null)
+                return;
+            data.TryGetValue("featherColumn", out var columnValue);
+            int.TryParse(columnValue, out var column);
+            if (!TryOpenJavaScript(path, line, column))
+                AssetDatabase.OpenAsset(asset, line, column);
+        }
 
         [OnOpenAsset(-100)]
-        public static bool OnOpenAsset(EntityId entityId, int line, int column)
+        public static bool OnOpenAsset(AssetObjectId objectId, int line) => OnOpenAsset(objectId, line, 0);
+
+        [OnOpenAsset(-100)]
+        public static bool OnOpenAsset(AssetObjectId objectId, int line, int column)
         {
-            var assetPath = AssetDatabase.GetAssetPath(entityId);
+            var assetPath = AssetDatabase.GetAssetPath(objectId);
             return TryOpenJavaScript(assetPath, line, column);
         }
 
@@ -334,6 +362,15 @@ namespace Feather.Editor
         {
             if (Path.IsPathRooted(assetPath) && File.Exists(assetPath))
                 return Path.GetFullPath(assetPath);
+            if (assetPath.StartsWith("Packages/", StringComparison.Ordinal))
+            {
+                var package = UnityEditor.PackageManager.PackageInfo.FindForAssetPath(assetPath);
+                if (package != null)
+                {
+                    var relativePath = assetPath.Substring(package.assetPath.Length).TrimStart('/');
+                    return Path.GetFullPath(Path.Combine(package.resolvedPath, relativePath));
+                }
+            }
             var projectRoot = Directory.GetParent(Application.dataPath)!.FullName;
             return Path.GetFullPath(Path.Combine(projectRoot, assetPath.Replace('\\', '/')));
         }

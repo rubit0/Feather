@@ -36,7 +36,7 @@ namespace Feather.Editor
                 if (path.StartsWith(ScriptsFolder)) continue;
 
                 var asset = AssetDatabase.LoadAssetAtPath<JavaScript>(path);
-                if (asset == null || !asset.ExtendsJsBehaviour) continue;
+                if (asset == null || !asset.ExtendsJsBehaviour || !asset.TryGetMetadata(out var metadata, out _)) continue;
                 originals.Add(asset);
 
                 // Also write a Resources copy as JavaScript for player loading by name
@@ -46,7 +46,7 @@ namespace Feather.Editor
                 var isNew = copy == null;
                 if (isNew)
                     copy = ScriptableObject.CreateInstance<JavaScript>();
-                copy.SetImportData(asset.text, asset.ClassName, asset.ExtendsJsBehaviour, asset.ImportError);
+                copy.SetImportData(asset.text, asset.ClassName, asset.ExtendsJsBehaviour, asset.ImportError, metadata);
                 copy.name = asset.name;
 
                 if (isNew)

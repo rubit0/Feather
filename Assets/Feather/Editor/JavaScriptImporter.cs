@@ -6,7 +6,7 @@ using UnityEngine;
 
 namespace Feather.Editor
 {
-    [ScriptedImporter(4, new[] { "js", "jsu", "jsfeather" }, overrideExts: new[] { "js" }, importQueueOffset: -1000)]
+    [ScriptedImporter(7, new[] { "js", "jsu", "jsfeather" }, overrideExts: new[] { "js" }, importQueueOffset: -1000)]
     public class JavaScriptImporter : ScriptedImporter
     {
         public override void OnImportAsset(AssetImportContext ctx)
@@ -18,16 +18,14 @@ namespace Feather.Editor
             var extends = false;
             string importError = null;
 
-            if (!Analyzer.TryAnalyze(scriptContent, out var meta, out var error))
+            if (!Analyzer.TryAnalyze(scriptContent, out var meta, out var error, allowHelpers: true))
             {
                 importError = error;
                 Debug.LogWarning($"[Feather] {ctx.assetPath}: {error}");
             }
             else if (!Analyzer.HasJSBehaviour(meta))
             {
-                importError = "Class should extend jsBehaviour to be usable as a component.";
                 className = meta.Class?.Name ?? className;
-                Debug.LogWarning($"[Feather] {ctx.assetPath}: {importError}");
             }
             else
             {
@@ -41,24 +39,12 @@ namespace Feather.Editor
                 }
             }
 
-            jsAsset.SetImportData(scriptContent, className, extends, importError);
+            jsAsset.SetImportData(scriptContent, className, extends, importError, meta);
             jsAsset.name = Path.GetFileNameWithoutExtension(ctx.assetPath);
 
             var icon = FeatherEditorIcons.JsScriptIcon;
             ctx.AddObjectToAsset("JavaScript", jsAsset, icon);
             ctx.SetMainObject(jsAsset);
-
-            if (Application.isPlaying && Runtime.Instance != null)
-            {
-                var path = ctx.assetPath;
-                EditorApplication.delayCall += () =>
-                {
-                    if (Runtime.Instance == null) return;
-                    var asset = AssetDatabase.LoadAssetAtPath<JavaScript>(path);
-                    if (asset != null)
-                        Runtime.Instance.ReloadScript(asset);
-                };
-            }
         }
     }
 }

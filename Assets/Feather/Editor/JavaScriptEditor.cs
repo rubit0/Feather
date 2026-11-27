@@ -26,7 +26,8 @@ namespace Feather.Editor
             }
             else if (!asset.ExtendsJsBehaviour)
             {
-                EditorGUILayout.HelpBox("This file has no class extending jsBehaviour.", MessageType.Warning);
+                EditorGUILayout.HelpBox("This script can be loaded with require(). To attach a script as a component, give it a class that extends jsBehaviour.",
+                    MessageType.Info);
             }
             else
             {
