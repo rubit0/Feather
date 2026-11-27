@@ -304,6 +304,7 @@ namespace Feather.Editor
             sb.AppendLine("    downloadAndRegister(url: string, callback?: (className: string | null, error: string | null) => void, replace?: boolean): void;");
             sb.AppendLine("    unloadScript(className: string | Function): boolean;");
             sb.AppendLine("    reloadAll(): void;");
+            sb.AppendLine("    isReplOpen(): boolean;");
             sb.AppendLine("    onSceneLoaded(callback: (scene: any, mode: any) => void): void;");
             sb.AppendLine("    waitForSeconds(seconds: number): any;");
             sb.AppendLine("    waitForEndOfFrame(): any;");

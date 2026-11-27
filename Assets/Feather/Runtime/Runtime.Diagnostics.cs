@@ -20,6 +20,8 @@ namespace Feather
         internal static string FormatJsDiagnostic(Exception exception, JavaScript asset = null) =>
             FormatException(exception, asset == null ? "script" : FormatAssetPath(asset), true);
 
+        internal static string FormatReplException(Exception exception) => FormatException(exception, "Feather REPL", false);
+
         private static string FormatException(Exception exception, string fallbackPath, bool links)
         {
             if (exception == null)

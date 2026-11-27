@@ -97,6 +97,8 @@ class GameManager extends jsBehaviour {
   }
 
   Update() {
+    if (Feather.isReplOpen()) return;
+
     // Press R to reload the active scene (simple demo restart)
     if (Unity.Input.GetKeyDown(Unity.KeyCode.R)) {
       const SceneManager = importNamespace("UnityEngine.SceneManagement").SceneManager;

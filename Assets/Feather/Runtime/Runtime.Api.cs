@@ -304,6 +304,7 @@ namespace Feather
                 createBehaviour = new Func<JsValue, JsValue, object>((target, script) =>
                     RequireLive(session, nameof(CreateBehaviour)) ? CreateBehaviourFromJs(target, script) : null),
                 listScripts = new Func<object>(() => session.Scripts.Keys.OrderBy(key => key).ToArray()),
+                isReplOpen = new Func<bool>(() => RuntimeRepl.IsOpen),
                 getScript = new Func<JsValue, object>(type => GetScriptFromJs(session, type)),
                 isScriptLoaded = new Func<JsValue, bool>(type => IsScriptLoadedFromJs(session, type)),
                 registerScript = new Func<JsValue, JsValue, JsValue, object>((source, name, replace) =>

@@ -208,7 +208,7 @@ namespace Feather
             var extraKey = extras == null || extras.Length == 0
                 ? ""
                 : string.Join(",", extras.OrderBy(n => n));
-            return $"{version}:{names.GetHashCode():X8}:reflect={AllowSystemReflection}:pkg={extraKey.GetHashCode():X8}:defs=2";
+            return $"{version}:{names.GetHashCode():X8}:reflect={AllowSystemReflection}:pkg={extraKey.GetHashCode():X8}:defs=3";
         }
 
         /// <summary>C# operator method → JS-friendly static alias (shared with TypeScript generation).</summary>

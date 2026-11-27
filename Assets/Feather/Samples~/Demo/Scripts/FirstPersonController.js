@@ -69,7 +69,7 @@ class FirstPersonController extends jsBehaviour {
   }
 
   Update() {
-    if (!this._controller) return;
+    if (!this._controller || Feather.isReplOpen()) return;
 
     const gm = Feather.findBehaviour(GameManager);
     if (gm && gm.won) return;

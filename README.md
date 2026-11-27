@@ -6,7 +6,7 @@
 
 Feather enables **JavaScript scripting in Unity** with IntelliSense, inspector fields like MonoBehaviours, and drag-and-drop `.js` components. No manual setup — add the UPM package, create a script, attach it.
 
-The package version is **2.0.0**. See the [Unity integration notes](docs/native-unity-integration.md) for implementation details and verification results.
+The package version is **2.1.0**. See the [Unity integration notes](docs/native-unity-integration.md) for implementation details and verification results.
 
 ## Install (UPM)
 
@@ -173,6 +173,21 @@ Feather.onSceneLoaded((scene, mode) => { /* … */ });
 ```
 
 Registered scripts persist across engine rebuilds for the session. Prefabs must already reference the `JavaScript` asset (or use hosts wired in the bundle). Inspector bridge fields are baked at edit time — new classes discovered only at runtime need prefabs built with matching bridge data.
+
+## Runtime REPL
+
+In the Demo Scene, press **F2** in Play Mode to open the Feather REPL. **Enter** runs a command, **Shift+Enter** adds a line, and **Esc** closes the overlay. The arrow buttons beside **Run** browse command history. The demo suspends movement and restart input while the REPL is open.
+
+The REPL evaluates in the live JavaScript session. In the demo, `selected` starts as the GameManager GameObject.
+
+```javascript
+const game = Feather.getBehaviour(selected, GameManager);
+game.collectedCount
+```
+
+Use `:select <GameObject name>` to change the target, `:clear` to clear output, or `:help` to see the commands. The overlay shows evaluation results, JavaScript errors, and Unity logs received while it is open. A successful hot reload resets JavaScript variables and keeps the overlay's command history for the life of its scene component.
+
+To enable the REPL in another scene, add **Feather → Runtime REPL** to a GameObject. It runs in the Editor and development players. Use `Feather.isReplOpen()` to suspend game input while the overlay is open.
 
 ## Settings
 
