@@ -6,7 +6,7 @@
 
 Feather enables **JavaScript scripting in Unity** with IntelliSense, inspector fields like MonoBehaviours, and drag-and-drop `.js` components. No manual setup — add the UPM package, create a script, attach it.
 
-The package version is **2.1.0**. See the [Unity integration notes](docs/native-unity-integration.md) for implementation details and verification results.
+The package version is **2.2.0**. See the [Unity integration notes](docs/native-unity-integration.md) for implementation details and verification results.
 
 ## Install (UPM)
 
@@ -28,7 +28,9 @@ Or in `Packages/manifest.json`:
 
 To select a Git revision, append an existing tag, branch, or commit after the path, such as `...?path=/Assets/Feather#main`.
 
-This repository is a Unity project used to develop Feather. The installable package is [`Assets/Feather`](Assets/Feather) (contains `package.json`); it is **not** under `Packages/`. The demo sample is `Assets/Feather/Samples~/Demo` — import it from Package Manager → Feather → Samples.
+This repository is a Unity project used to develop Feather. The installable package is [`Assets/Feather`](Assets/Feather) (contains `package.json`); it is **not** under `Packages/`.
+
+This checkout uses the Universal Render Pipeline. Open [DemoScene.unity](Assets/Feather/Samples/Demo/DemoScene.unity) to run the demo from the project.
 
 ## Quick Start
 
